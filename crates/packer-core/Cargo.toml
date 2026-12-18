@@ -1,0 +1,7 @@
+[package]
+name = "packer-core"
+version = "0.1.0"
+edition = "2021"
+description = "Core packing library for Capple"
+
+[dependencies]
