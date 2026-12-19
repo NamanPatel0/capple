@@ -1,41 +1,32 @@
+<div align="center">
+
+<img src="icon.png" alt="Capple icon" width="128" />
+
 # Capple
 
-Capple is a cross-platform desktop application built with **Tauri 2**, **Rust**, and **TypeScript + React (Vite)**, backed by the `packer-core` workspace crate.
+Offline codebase snapshot app built on Rust and Tauri 2.
 
-## Overview
+[![release](https://img.shields.io/badge/release-v0.1.0-blue)](https://github.com/NamanPatel0/capple/releases)
+[![platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-informational)](https://github.com/NamanPatel0/capple/releases)
+[![license](https://img.shields.io/badge/license-MIT-green)](#license)
 
-Capple runs as a native desktop window (no browser tab required) with a Rust backend split into:
+</div>
 
-- `src-tauri/` — Tauri v2 application shell, window management, and IPC command bindings.
-- `crates/packer-core/` — Core Rust library crate for packing logic and shared domain primitives.
-- `src/` — TypeScript + React frontend rendered inside the native webview.
+---
 
-## Planned Features
+Capple is a Rust-based alternative to Repomix for turning local codebases into clean snapshots for chatbots without requiring Node.js on the user's machine, a browser app, or a third-party GUI wrapper (unlike Repomix's CLI).
 
-- Native desktop UI for configuring and running packing jobs via `packer-core`
-- Fast, deterministic asset/package processing in Rust
-- Real-time progress reporting and structured diagnostics over Tauri IPC
-- Cross-platform builds for Windows, macOS, and Linux
+## Structure
 
-## Prerequisites
+- `crates/packer-core/` - Rust packing & asset engine
+- `src-tauri/` - Tauri 2 shell & IPC
+- `src/` - React + TypeScript UI (bundled at build time)
 
-- **Node.js** (v18+ recommended) and **npm**
-- **Rust** (`rustc` and `cargo` via [rustup](https://rustup.rs/))
-- Platform native prerequisites for Tauri 2:
-  - **Windows:** Visual Studio C++ Build Tools (MSVC + Windows 10/11 SDK) and Microsoft Edge WebView2
-  - **macOS:** Xcode Command Line Tools
-  - **Linux:** WebKitGTK and system build libraries (see Tauri 2 prerequisites)
+## Building from Source
 
-## Local Development
+- **Rust core only:** `cargo test` / `cargo build` (no Node.js needed)
+- **Full desktop app:** Node.js (v18+) + Rust/Tauri deps, then `npm run tauri build`
 
-Install frontend dependencies:
+## License
 
-```bash
-npm install
-```
-
-Launch the native desktop dev window:
-
-```bash
-npm run tauri dev
-```
+MIT
