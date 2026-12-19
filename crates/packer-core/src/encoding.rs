@@ -1,6 +1,6 @@
 //! Text encoding classification and safe read helpers.
 
-use std::fs;
+use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::Path;
 
@@ -22,6 +22,14 @@ pub fn decode_text(bytes: &[u8]) -> Result<&str, EncodingRejection> {
         return Err(EncodingRejection::Binary);
     }
     std::str::from_utf8(bytes).map_err(|_| EncodingRejection::InvalidEncoding)
+}
+
+/// Validate an owned byte buffer as UTF-8 text without copying it again.
+pub fn into_text(bytes: Vec<u8>) -> Result<String, EncodingRejection> {
+    if bytes.contains(&0) {
+        return Err(EncodingRejection::Binary);
+    }
+    String::from_utf8(bytes).map_err(|_| EncodingRejection::InvalidEncoding)
 }
 
 /// Classify a bounded prefix that may end in an incomplete UTF-8 sequence.
@@ -53,14 +61,60 @@ pub enum ReadTextError {
     Io(io::Error),
     /// The file contents were rejected as binary or non-UTF-8.
     Rejected(EncodingRejection),
+    /// The file exceeded the caller-provided byte limit.
+    TooLarge,
 }
 
 /// Read an entire file and validate it as UTF-8 text.
 pub fn read_text_file(path: &Path) -> Result<String, ReadTextError> {
     let bytes = fs::read(path).map_err(ReadTextError::Io)?;
-    decode_text(&bytes)
-        .map(str::to_owned)
-        .map_err(ReadTextError::Rejected)
+    into_text(bytes).map_err(ReadTextError::Rejected)
+}
+
+/// Read a file as UTF-8 text with a hard byte cap and a single early prefix check.
+///
+/// The file is opened once. Its declared size and the bounded prefix are checked
+/// before reading the rest of the body so binary or oversized files exit early.
+pub fn read_text_file_bounded(path: &Path, max_bytes: u64) -> Result<String, ReadTextError> {
+    let mut file = File::open(path).map_err(ReadTextError::Io)?;
+    let declared_size = file.metadata().map_err(ReadTextError::Io)?.len();
+    if declared_size > max_bytes {
+        return Err(ReadTextError::TooLarge);
+    }
+
+    let mut prefix = [0u8; 8192];
+    let mut filled = 0usize;
+    while filled < prefix.len() {
+        match file.read(&mut prefix[filled..]) {
+            Ok(0) => break,
+            Ok(count) => filled += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(ReadTextError::Io(error)),
+        }
+    }
+    if filled as u64 > max_bytes {
+        return Err(ReadTextError::TooLarge);
+    }
+    classify_prefix(&prefix[..filled]).map_err(ReadTextError::Rejected)?;
+
+    let capacity = usize::try_from(
+        declared_size
+            .min(max_bytes.saturating_add(1))
+            .max(filled as u64),
+    )
+    .unwrap_or(usize::MAX);
+    let mut bytes = Vec::with_capacity(capacity);
+    bytes.extend_from_slice(&prefix[..filled]);
+
+    let remaining = max_bytes.saturating_add(1).saturating_sub(filled as u64);
+    let mut limited = file.take(remaining);
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(ReadTextError::Io)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(ReadTextError::TooLarge);
+    }
+    into_text(bytes).map_err(ReadTextError::Rejected)
 }
 
 #[cfg(test)]

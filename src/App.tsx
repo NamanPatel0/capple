@@ -1,12 +1,27 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 
 type SnapshotFormat = "markdown" | "json" | "text";
 type SourceKind = "folder" | "archive";
 type StepNumber = 1 | 2 | 3 | 4;
 type WindowAction = "minimize" | "close";
+type CopyStatus = "idle" | "copied" | "failed";
+type SaveFeedback = { tone: "success" | "error"; message: string } | null;
+type SnapshotError = { title: string; message: string } | null;
+
+const FORMAT_EXTENSIONS: Record<SnapshotFormat, string> = {
+  markdown: "md",
+  json: "json",
+  text: "txt",
+};
+
+const FORMAT_LABELS: Record<SnapshotFormat, string> = {
+  markdown: "Markdown",
+  json: "JSON",
+  text: "Plain text",
+};
 
 type SnapshotRequest = {
   root: string;
@@ -67,6 +82,42 @@ function isRarPath(path: string): boolean {
   return /\.rar$/i.test(path.trim());
 }
 
+function snapshotFileName(root: string, format: SnapshotFormat): string {
+  const trimmed = root.replace(/[\\/]+$/, "");
+  const leaf = trimmed.split(/[\\/]/).pop() ?? "";
+  const withoutArchive = leaf.replace(/\.(zip|rar)$/i, "");
+  const stem =
+    withoutArchive
+      .replace(/[<>:"/\\|?*\u0000-\u001f]/g, "-")
+      .replace(/[. ]+$/g, "")
+      .trim() || "snapshot";
+  return `capple-${stem}.${FORMAT_EXTENSIONS[format]}`;
+}
+
+function fallbackCopyText(text: string): void {
+  const previousFocus =
+    document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const textarea = document.createElement("textarea");
+  textarea.value = text;
+  textarea.setAttribute("readonly", "");
+  textarea.style.position = "fixed";
+  textarea.style.top = "0";
+  textarea.style.left = "0";
+  textarea.style.opacity = "0";
+  document.body.appendChild(textarea);
+  textarea.select();
+  let copied = false;
+  try {
+    copied = document.execCommand("copy");
+  } finally {
+    textarea.remove();
+    previousFocus?.focus({ preventScroll: true });
+  }
+  if (!copied) {
+    throw new Error("Clipboard copy was rejected");
+  }
+}
+
 const REASON_LABELS: Record<string, string> = {
   excluded_by_glob: "Excluded by glob pattern",
   git_ignored: "Ignored by .gitignore",
@@ -125,7 +176,12 @@ export function App() {
   const [busy, setBusy] = useState<"preview" | "pack" | null>(null);
   const [preview, setPreview] = useState<SnapshotPreview | null>(null);
   const [packed, setPacked] = useState<SnapshotResponse | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [sourceError, setSourceError] = useState<string | null>(null);
+  const [snapshotError, setSnapshotError] = useState<SnapshotError>(null);
+  const [copyStatus, setCopyStatus] = useState<CopyStatus>("idle");
+  const [saving, setSaving] = useState(false);
+  const [saveFeedback, setSaveFeedback] = useState<SaveFeedback>(null);
+  const previousStepRef = useRef<StepNumber>(activeStep);
 
   const sourceLocked = sourceKind !== null && activeStep > 1;
   const filterLocked = activeStep > 2;
@@ -136,11 +192,39 @@ export function App() {
       : sourceKind === "folder"
         ? "Local Folder"
         : "Source";
+  const snapshotExtension = FORMAT_EXTENSIONS[format];
+  const feedbackMessage =
+    copyStatus === "copied"
+      ? "Copied to clipboard."
+      : copyStatus === "failed"
+        ? "Copy failed. Select the text below and copy manually."
+        : (saveFeedback?.message ?? "");
+  const feedbackIsError =
+    copyStatus === "failed" || saveFeedback?.tone === "error";
+
+  useEffect(() => {
+    if (previousStepRef.current === activeStep) return;
+    previousStepRef.current = activeStep;
+    const heading = document.getElementById(`step-${activeStep}-title`);
+    if (heading) {
+      heading.focus({ preventScroll: true });
+      heading.scrollIntoView({ block: "nearest" });
+    }
+  }, [activeStep]);
+
+  useEffect(() => {
+    if (copyStatus !== "copied") return;
+    const timeout = window.setTimeout(() => setCopyStatus("idle"), 2200);
+    return () => window.clearTimeout(timeout);
+  }, [copyStatus]);
 
   function clearResults() {
     setPreview(null);
     setPacked(null);
-    setError(null);
+    setSourceError(null);
+    setSnapshotError(null);
+    setCopyStatus("idle");
+    setSaveFeedback(null);
   }
 
   async function pickSource(kind: SourceKind) {
@@ -168,6 +252,7 @@ export function App() {
       const selectedPath = Array.isArray(selected) ? selected[0] : selected;
       if (typeof selectedPath === "string" && selectedPath.length > 0) {
         setRoot(selectedPath);
+        setSourceError(null);
         if (kind === "archive" && isRarPath(selectedPath)) {
           setActiveStep(1);
         } else {
@@ -175,7 +260,7 @@ export function App() {
         }
       }
     } catch (reason) {
-      setError(`Native picker unavailable: ${errorMessage(reason)}`);
+      setSourceError(`Native picker unavailable: ${errorMessage(reason)}`);
     }
   }
 
@@ -227,8 +312,11 @@ export function App() {
 
   async function handlePreview() {
     setBusy("preview");
-    setError(null);
+    setSnapshotError(null);
     setPacked(null);
+    setPreview(null);
+    setCopyStatus("idle");
+    setSaveFeedback(null);
     try {
       const result = await invoke<SnapshotPreview>("preview_snapshot", {
         request: buildRequest(),
@@ -236,7 +324,10 @@ export function App() {
       setPreview(result);
     } catch (reason) {
       setPreview(null);
-      setError(errorMessage(reason));
+      setSnapshotError({
+        title: "Preview failed",
+        message: errorMessage(reason),
+      });
     } finally {
       setBusy(null);
     }
@@ -244,8 +335,11 @@ export function App() {
 
   async function handlePack() {
     setBusy("pack");
-    setError(null);
+    setSnapshotError(null);
     setPreview(null);
+    setPacked(null);
+    setCopyStatus("idle");
+    setSaveFeedback(null);
     try {
       const result = await invoke<SnapshotResponse>("pack_snapshot", {
         request: buildRequest(),
@@ -253,9 +347,65 @@ export function App() {
       setPacked(result);
     } catch (reason) {
       setPacked(null);
-      setError(errorMessage(reason));
+      setSnapshotError({
+        title: "Packing failed",
+        message: errorMessage(reason),
+      });
     } finally {
       setBusy(null);
+    }
+  }
+
+  async function handleCopySnapshot() {
+    if (!packed || busy !== null) return;
+    setSaveFeedback(null);
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(packed.content);
+      } else {
+        fallbackCopyText(packed.content);
+      }
+      setCopyStatus("copied");
+    } catch {
+      try {
+        fallbackCopyText(packed.content);
+        setCopyStatus("copied");
+      } catch {
+        setCopyStatus("failed");
+      }
+    }
+  }
+
+  async function handleSaveSnapshot() {
+    if (!packed || busy !== null || saving) return;
+    setCopyStatus("idle");
+    setSaveFeedback(null);
+    setSaving(true);
+    try {
+      const extension = FORMAT_EXTENSIONS[format];
+      const targetPath = await save({
+        title: "Save snapshot",
+        defaultPath: snapshotFileName(packed.root, format),
+        filters: [
+          {
+            name: `${FORMAT_LABELS[format]} snapshot`,
+            extensions: [extension],
+          },
+        ],
+      });
+      if (typeof targetPath !== "string" || targetPath.length === 0) return;
+      await invoke("save_snapshot", {
+        path: targetPath,
+        content: packed.content,
+      });
+      setSaveFeedback({ tone: "success", message: `Saved to ${targetPath}` });
+    } catch (reason) {
+      setSaveFeedback({
+        tone: "error",
+        message: `Save failed: ${errorMessage(reason)}`,
+      });
+    } finally {
+      setSaving(false);
     }
   }
 
@@ -276,9 +426,6 @@ export function App() {
     <div className="app-shell">
       <header className="titlebar" data-tauri-drag-region>
         <div className="titlebar-brand" data-tauri-drag-region>
-          <span className="brand-mark" aria-hidden="true" data-tauri-drag-region>
-            C
-          </span>
           <span data-tauri-drag-region>Capple</span>
         </div>
         <div className="window-controls">
@@ -305,14 +452,7 @@ export function App() {
 
       <main className="app">
         <header className="page-header">
-          <div className="page-heading">
-            <p className="eyebrow">Offline codebase snapshot</p>
-            <h1>Capple</h1>
-          </div>
-          <p className="privacy-pill">
-            <span className="privacy-dot" aria-hidden="true" />
-            Local only · No telemetry
-          </p>
+          <p className="eyebrow">Offline codebase snapshot tool</p>
           <p className="page-lede">
             Preview or pack local source files. Nothing is uploaded or sent to a service.
           </p>
@@ -330,7 +470,9 @@ export function App() {
               <div className="step-heading">
                 <div>
                   <span className="step-kicker">Step 01</span>
-                  <h2 id="step-source-title">Source</h2>
+                  <h2 id="step-source-title" tabIndex={-1}>
+                    Source
+                  </h2>
                 </div>
                 {sourceLocked && (
                   <span className="step-badge">{sourceLabel} · Locked</span>
@@ -402,6 +544,8 @@ export function App() {
                   autoComplete="off"
                   value={root}
                   onChange={(event) => updateRoot(event.target.value)}
+                  disabled={sourceLocked}
+                  aria-describedby="source-path-hint"
                   placeholder={
                     sourceKind === "archive"
                       ? "C:\\path\\to\\project.zip"
@@ -409,25 +553,23 @@ export function App() {
                   }
                 />
               </label>
-              <p className="field-hint">
+              <p className="field-hint" id="source-path-hint">
                 {sourceLocked
                   ? "Source locked. Use a Back control to unlock Step 01 and switch."
                   : "Choose a source card to browse natively, or enter a path below."}
               </p>
-              {!sourceLocked && error && (
-                <div className="notice error-notice" role="alert">
-                  <h3>Source selection failed</h3>
-                  <p>{error}</p>
-                </div>
+              {!sourceLocked && sourceError && (
+                <ErrorNotice
+                  title="Source selection failed"
+                  message={sourceError}
+                  onDismiss={() => setSourceError(null)}
+                />
               )}
               {sourceKind === "archive" && isRarPath(root) && (
-                <div className="notice error-notice" role="alert">
-                  <h3>RAR archives are coming soon</h3>
-                  <p>
-                    RAR is not supported yet. Choose a .zip archive or a local folder
-                    instead.
-                  </p>
-                </div>
+                <ErrorNotice
+                  title="RAR archives are coming soon"
+                  message="RAR is not supported yet. Choose a .zip archive or a local folder instead."
+                />
               )}
               {!sourceLocked && sourceKind !== null && (
                 <div className="step-actions">
@@ -435,7 +577,7 @@ export function App() {
                     type="button"
                     className="button primary-button"
                     disabled={!root.trim() || isRarPath(root) || busy !== null}
-                    onClick={() => setActiveStep(2)}
+                    onClick={() => goToStep(2)}
                   >
                     Continue <span aria-hidden="true">→</span>
                   </button>
@@ -456,7 +598,9 @@ export function App() {
                 <div className="step-heading">
                   <div>
                     <span className="step-kicker">Step 02</span>
-                    <h2 id="step-filter-title">Filter</h2>
+                    <h2 id="step-filter-title" tabIndex={-1}>
+                      Filter
+                    </h2>
                   </div>
                   {filterLocked && <span className="step-badge">Locked</span>}
                 </div>
@@ -516,7 +660,7 @@ export function App() {
                     <button
                       type="button"
                       className="button primary-button"
-                      onClick={() => setActiveStep(3)}
+                      onClick={() => goToStep(3)}
                     >
                       Next <span aria-hidden="true">→</span>
                     </button>
@@ -538,7 +682,9 @@ export function App() {
                 <div className="step-heading">
                   <div>
                     <span className="step-kicker">Step 03</span>
-                    <h2 id="step-format-title">Format &amp; Capacity</h2>
+                    <h2 id="step-format-title" tabIndex={-1}>
+                      Format &amp; Capacity
+                    </h2>
                   </div>
                   {formatLocked && <span className="step-badge">Locked</span>}
                 </div>
@@ -583,7 +729,7 @@ export function App() {
                     <button
                       type="button"
                       className="button primary-button"
-                      onClick={() => setActiveStep(4)}
+                      onClick={() => goToStep(4)}
                     >
                       Next <span aria-hidden="true">→</span>
                     </button>
@@ -598,11 +744,17 @@ export function App() {
               <div className="step-rail" aria-hidden="true">
                 <SidebarIndex step={4} />
               </div>
-              <section className="step-panel" aria-labelledby="step-preview-title">
+              <section
+                className="step-panel"
+                aria-labelledby="step-preview-title"
+                aria-busy={busy !== null}
+              >
                 <div className="step-heading">
                   <div>
                     <span className="step-kicker">Step 04</span>
-                    <h2 id="step-preview-title">Preview &amp; Pack</h2>
+                    <h2 id="step-preview-title" tabIndex={-1}>
+                      Preview &amp; Pack
+                    </h2>
                   </div>
                   <span className="step-badge">{sourceLabel}</span>
                 </div>
@@ -630,11 +782,12 @@ export function App() {
                   </button>
                 </div>
 
-                {error && (
-                  <div className="notice error-notice" role="alert">
-                    <h3>Snapshot failed</h3>
-                    <p>{error}</p>
-                  </div>
+                {snapshotError && (
+                  <ErrorNotice
+                    title={snapshotError.title}
+                    message={snapshotError.message}
+                    onDismiss={() => setSnapshotError(null)}
+                  />
                 )}
 
                 {preview && (
@@ -693,6 +846,33 @@ export function App() {
                       {packed.fileCount} files · {formatBytes(packed.totalBytes)} · ~
                       {packed.tokenEstimate.toLocaleString()} estimated tokens
                     </p>
+                    <div className="result-toolbar">
+                      <button
+                        type="button"
+                        className="button secondary-button compact-button"
+                        onClick={() => void handleCopySnapshot()}
+                        disabled={busy !== null}
+                      >
+                        {copyStatus === "copied" ? "Copied" : "Copy snapshot"}
+                      </button>
+                      <button
+                        type="button"
+                        className="button primary-button compact-button"
+                        onClick={() => void handleSaveSnapshot()}
+                        disabled={busy !== null || saving}
+                      >
+                        {saving ? "Saving…" : `Save .${snapshotExtension}`}
+                      </button>
+                      <span
+                        className={`result-feedback${
+                          feedbackIsError ? " result-feedback--error" : ""
+                        }`}
+                        role="status"
+                        aria-live="polite"
+                      >
+                        {feedbackMessage}
+                      </span>
+                    </div>
                     <SkippedFiles files={packed.skippedFiles} />
                     <details className="content-details" open>
                       <summary>Formatted snapshot</summary>
@@ -744,6 +924,35 @@ export function App() {
           )}
         </ol>
       </main>
+    </div>
+  );
+}
+
+function ErrorNotice({
+  title,
+  message,
+  onDismiss,
+}: {
+  title: string;
+  message: string;
+  onDismiss?: () => void;
+}) {
+  return (
+    <div className="notice error-notice" role="alert">
+      <div className="notice-body">
+        <h3>{title}</h3>
+        <p>{message}</p>
+      </div>
+      {onDismiss && (
+        <button
+          type="button"
+          className="notice-dismiss"
+          onClick={onDismiss}
+          aria-label={`Dismiss ${title}`}
+        >
+          Dismiss
+        </button>
+      )}
     </div>
   );
 }

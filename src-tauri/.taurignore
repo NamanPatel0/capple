@@ -1,0 +1,6 @@
+# Keep the Tauri dev watcher away from build and generated outputs.
+target/
+**/target/
+gen/
+**/gen/
+**/*.tsbuildinfo

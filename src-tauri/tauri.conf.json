@@ -16,6 +16,10 @@
         "title": "Capple",
         "width": 1024,
         "height": 720,
+        "minWidth": 640,
+        "minHeight": 560,
+        "center": true,
+        "backgroundColor": "#090909",
         "resizable": true,
         "decorations": false
       }

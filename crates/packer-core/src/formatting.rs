@@ -1,9 +1,14 @@
 //! Deterministic snapshot formatting for various output formats.
 
+use std::borrow::Cow;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
+use serde::Serialize;
+
 use crate::config::{
-    JsonOptions, MarkdownOptions, OutputFormat, PackConfig, SkipReason, SkippedFile, TextOptions,
+    JsonOptions, MarkdownOptions, OutputFormat, PackConfig, SkipReason, SkippedFile,
+    SnapshotConfig, TextOptions,
 };
 
 /// A snapshot entry with content and metadata for formatting.
@@ -21,13 +26,38 @@ pub struct SnapshotEntry {
     pub hash: Option<String>,
 }
 
-/// Sanitize control characters for formatted snapshot output.
-///
-/// Normalizes CRLF and lone CR to LF, preserves tabs and newlines, and replaces
-/// every other control character (including terminal escape/CSV control bytes)
-/// and bidi formatting override with U+FFFD.
-pub fn sanitize_control_characters(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
+#[inline]
+fn is_disallowed_control(ch: char) -> bool {
+    ch == '\r'
+        || (ch != '\n'
+            && ch != '\t'
+            && (ch.is_control()
+                || matches!(
+                    ch,
+                    '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+                )))
+}
+
+/// Fast check whether any character needs control/bidi sanitization or CR normalization.
+#[inline]
+fn needs_control_sanitization(input: &str) -> bool {
+    if input.is_ascii() {
+        input
+            .bytes()
+            .any(|byte| (byte < 0x20 && byte != b'\n' && byte != b'\t') || byte == 0x7f)
+    } else {
+        input.chars().any(is_disallowed_control)
+    }
+}
+
+/// Write a sanitized copy of `input` into `out`, reusing `out`'s allocation.
+fn sanitize_control_characters_into(input: &str, out: &mut String) {
+    out.clear();
+    if !needs_control_sanitization(input) {
+        out.push_str(input);
+        return;
+    }
+    out.reserve(input.len());
     let mut chars = input.chars().peekable();
     while let Some(ch) = chars.next() {
         if ch == '\r' {
@@ -37,18 +67,111 @@ pub fn sanitize_control_characters(input: &str) -> String {
             out.push('\n');
         } else if ch == '\n' || ch == '\t' {
             out.push(ch);
-        } else if ch.is_control()
-            || matches!(
-                ch,
-                '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-            )
-        {
+        } else if is_disallowed_control(ch) {
             out.push('\u{FFFD}');
         } else {
             out.push(ch);
         }
     }
+}
+
+fn sanitize_cow(input: &str) -> Cow<'_, str> {
+    if needs_control_sanitization(input) {
+        Cow::Owned(sanitize_control_characters(input))
+    } else {
+        Cow::Borrowed(input)
+    }
+}
+
+fn push_sanitized(out: &mut String, input: &str, scratch: &mut String) {
+    if needs_control_sanitization(input) {
+        sanitize_control_characters_into(input, scratch);
+        out.push_str(scratch);
+    } else {
+        out.push_str(input);
+    }
+}
+
+/// Append sanitized content directly to `out`; returns whether it ends with `\n`.
+fn append_sanitized_content(out: &mut String, content: &str, scratch: &mut String) -> bool {
+    if needs_control_sanitization(content) {
+        sanitize_control_characters_into(content, scratch);
+        let ends_with_newline = scratch.ends_with('\n');
+        out.push_str(scratch);
+        ends_with_newline
+    } else {
+        out.push_str(content);
+        content.ends_with('\n')
+    }
+}
+
+/// Sanitize control characters for formatted snapshot output.
+///
+/// Normalizes CRLF and lone CR to LF, preserves tabs and newlines, and replaces
+/// every other control character (including terminal escape/CSV control bytes)
+/// and bidi formatting override with U+FFFD.
+pub fn sanitize_control_characters(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    sanitize_control_characters_into(input, &mut out);
     out
+}
+
+fn sanitized_path_cow(path: &Path) -> Cow<'_, str> {
+    match path.to_str() {
+        Some(text) => sanitize_cow(text),
+        None => Cow::Owned(sanitize_control_characters(&path.to_string_lossy())),
+    }
+}
+
+struct PreparedEntry<'a> {
+    entry: &'a SnapshotEntry,
+    relative_path: Cow<'a, str>,
+    hash: Option<Cow<'a, str>>,
+}
+
+struct PreparedSkipped<'a> {
+    path: Cow<'a, str>,
+    reason: &'a SkipReason,
+}
+
+fn static_skip_reason(reason: &SkipReason) -> Option<&'static str> {
+    match reason {
+        SkipReason::ExcludedByGlob => Some("Excluded by glob pattern"),
+        SkipReason::GitIgnored => Some("Ignored by .gitignore"),
+        SkipReason::TooLarge => Some("File too large"),
+        SkipReason::Binary => Some("Binary file"),
+        SkipReason::SymlinkOutsideRoot => Some("Symlink points outside root"),
+        SkipReason::IoError(_) => None,
+        SkipReason::Hidden => Some("Hidden file"),
+        SkipReason::InvalidEncoding => Some("Invalid UTF-8 encoding"),
+        SkipReason::UnsafeArchivePath => Some("Unsafe archive path"),
+        SkipReason::ArchiveLimitExceeded => Some("Archive safety limit exceeded"),
+        SkipReason::OutputArtifact => Some("Snapshot output excluded"),
+        SkipReason::UnsupportedEntry => Some("Unsupported archive entry"),
+    }
+}
+
+fn skip_reason_cow(reason: &SkipReason) -> Cow<'_, str> {
+    match reason {
+        SkipReason::IoError(message) => {
+            let mut out = String::with_capacity("I/O error: ".len() + message.len());
+            out.push_str("I/O error: ");
+            let mut scratch = String::new();
+            push_sanitized(&mut out, message, &mut scratch);
+            Cow::Owned(out)
+        }
+        _ => Cow::Borrowed(static_skip_reason(reason).unwrap_or_default()),
+    }
+}
+
+fn write_skip_reason(out: &mut String, reason: &SkipReason, scratch: &mut String) {
+    match reason {
+        SkipReason::IoError(message) => {
+            out.push_str("I/O error: ");
+            push_sanitized(out, message, scratch);
+        }
+        _ => out.push_str(static_skip_reason(reason).unwrap_or_default()),
+    }
 }
 
 /// Format a snapshot according to the output format configuration.
@@ -59,115 +182,143 @@ pub fn format_snapshot(
     token_estimate: Option<u64>,
     total_bytes: u64,
 ) -> String {
-    // Sanitize before formatting so every output format emits safe text.
-    let mut entries = entries.to_vec();
-    for entry in &mut entries {
-        entry.content = sanitize_control_characters(&entry.content);
-        let path_text = entry.relative_path.to_string_lossy().into_owned();
-        let sanitized_path = sanitize_control_characters(&path_text);
-        if sanitized_path != path_text {
-            entry.relative_path = PathBuf::from(sanitized_path);
-        }
-        if let Some(hash) = &mut entry.hash {
-            *hash = sanitize_control_characters(hash);
-        }
-    }
-    // Normalize input order at the formatting boundary so callers receive the same
-    // byte-for-byte output even if traversal or upstream code supplied another order.
-    entries.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
-    let mut skipped = skipped.to_vec();
-    for skip in &mut skipped {
-        skip.path = sanitize_control_characters(&skip.path);
-        if let SkipReason::IoError(message) = &mut skip.reason {
-            *message = sanitize_control_characters(message);
-        }
-    }
-    skipped.sort_by(|left, right| left.path.cmp(&right.path));
+    format_snapshot_with_config(
+        entries,
+        &config.snapshot,
+        skipped,
+        token_estimate,
+        total_bytes,
+    )
+}
 
-    match &config.snapshot.output {
+/// Format a snapshot directly from a borrowed snapshot configuration.
+///
+/// This avoids cloning the full `SnapshotConfig` (and every entry's content)
+/// when packing through the desktop IPC layer.
+pub fn format_snapshot_with_config(
+    entries: &[SnapshotEntry],
+    snapshot_config: &SnapshotConfig,
+    skipped: &[SkippedFile],
+    token_estimate: Option<u64>,
+    total_bytes: u64,
+) -> String {
+    // Sanitize metadata once and sort borrowed entries so caller order never
+    // changes the byte-for-byte output; content is sanitized while streaming.
+    let mut prepared_entries: Vec<PreparedEntry<'_>> = entries
+        .iter()
+        .map(|entry| PreparedEntry {
+            entry,
+            relative_path: sanitized_path_cow(&entry.relative_path),
+            hash: entry.hash.as_deref().map(sanitize_cow),
+        })
+        .collect();
+    prepared_entries.sort_by(|left, right| {
+        Path::new(left.relative_path.as_ref()).cmp(Path::new(right.relative_path.as_ref()))
+    });
+
+    let mut prepared_skipped: Vec<PreparedSkipped<'_>> = skipped
+        .iter()
+        .map(|skip| PreparedSkipped {
+            path: sanitize_cow(&skip.path),
+            reason: &skip.reason,
+        })
+        .collect();
+    prepared_skipped.sort_by(|left, right| left.path.as_ref().cmp(right.path.as_ref()));
+
+    match &snapshot_config.output {
         OutputFormat::Markdown(opts) => format_markdown(
-            &entries,
+            &prepared_entries,
             opts,
-            &skipped,
+            &prepared_skipped,
             token_estimate,
             total_bytes,
-            &config.snapshot.root,
+            &snapshot_config.root,
         ),
         OutputFormat::Json(opts) => format_json(
-            &entries,
+            &prepared_entries,
             opts,
-            &skipped,
+            &prepared_skipped,
             token_estimate,
             total_bytes,
-            &config.snapshot.root,
+            &snapshot_config.root,
         ),
-        OutputFormat::Text(opts) => format_text(&entries, opts, &skipped),
+        OutputFormat::Text(opts) => format_text(&prepared_entries, opts, &prepared_skipped),
     }
 }
 
 /// Format as Markdown with file tree and contents.
 fn format_markdown(
-    entries: &[SnapshotEntry],
+    entries: &[PreparedEntry<'_>],
     opts: &MarkdownOptions,
-    skipped: &[SkippedFile],
+    skipped: &[PreparedSkipped<'_>],
     token_estimate: Option<u64>,
     total_bytes: u64,
     root: &Path,
 ) -> String {
-    let mut out = String::new();
+    let content_bytes: usize = entries.iter().map(|item| item.entry.content.len()).sum();
+    let skipped_bytes: usize = skipped.iter().map(|skip| skip.path.len() + 48).sum();
+    let mut out = String::with_capacity(
+        content_bytes
+            .saturating_add(entries.len().saturating_mul(128))
+            .saturating_add(skipped_bytes)
+            .saturating_add(1024),
+    );
+    let mut scratch = String::new();
 
     // Header
     out.push_str("# Codebase Snapshot\n\n");
-    out.push_str(&format!(
-        "**Root:** `{}`\n",
-        sanitize_control_characters(&root.display().to_string())
-    ));
-    out.push_str(&format!("**Files:** {}\n", entries.len()));
-    out.push_str(&format!("**Total Size:** {} bytes\n", total_bytes));
+    out.push_str("**Root:** `");
+    push_sanitized(&mut out, &root.to_string_lossy(), &mut scratch);
+    out.push_str("`\n");
+    let _ = writeln!(out, "**Files:** {}", entries.len());
+    let _ = writeln!(out, "**Total Size:** {} bytes", total_bytes);
     if opts.include_token_estimate {
         if let Some(tokens) = token_estimate {
-            out.push_str(&format!("**Estimated Tokens:** ~{}\n", tokens));
+            let _ = writeln!(out, "**Estimated Tokens:** ~{}", tokens);
         }
     }
     out.push('\n');
 
     // File tree
     if opts.include_tree {
-        out.push_str("## File Tree\n\n");
-        out.push_str("```\n");
-        out.push_str(&build_tree(entries, opts.tree_max_depth));
+        out.push_str("## File Tree\n\n```\n");
+        write_tree(&mut out, entries, opts.tree_max_depth);
         out.push_str("```\n\n");
     }
 
     // File contents
     out.push_str("## File Contents\n\n");
 
-    for entry in entries {
-        let display_path = if opts.use_relative_paths {
-            sanitize_control_characters(&entry.relative_path.to_string_lossy())
+    for item in entries {
+        let entry = item.entry;
+        out.push_str("### `");
+        if opts.use_relative_paths {
+            out.push_str(&item.relative_path);
         } else {
-            sanitize_control_characters(&root.join(&entry.relative_path).display().to_string())
-        };
-
-        out.push_str(&format!("### `{}`\n\n", display_path));
+            let joined = root.join(Path::new(item.relative_path.as_ref()));
+            push_sanitized(&mut out, &joined.to_string_lossy(), &mut scratch);
+        }
+        out.push_str("`\n\n");
 
         // Metadata line
-        let mut meta = vec![format!("**Size:** {} bytes", entry.size)];
+        out.push_str("**Size:** ");
+        let _ = write!(out, "{} bytes", entry.size);
         if opts.include_token_estimate {
             if let Some(tokens) = entry.token_estimate {
-                meta.push(format!("**Tokens:** ~{}", tokens));
+                let _ = write!(out, " | **Tokens:** ~{}", tokens);
             }
         }
-        if let Some(ref hash) = entry.hash {
-            meta.push(format!("**Hash:** {}", hash));
+        if let Some(hash) = &item.hash {
+            let _ = write!(out, " | **Hash:** {}", hash);
         }
-        out.push_str(&format!("{}\n\n", meta.join(" | ")));
+        out.push_str("\n\n");
 
         // Content in code block
-        let lang = detect_language(&entry.relative_path);
-        out.push_str(&format!("```{}\n", lang));
-        out.push_str(&entry.content);
-        if !entry.content.ends_with('\n') {
+        let lang = detect_language(Path::new(item.relative_path.as_ref()));
+        out.push_str("```");
+        out.push_str(lang);
+        out.push('\n');
+        if !append_sanitized_content(&mut out, &entry.content, &mut scratch) {
             out.push('\n');
         }
         out.push_str("```\n\n");
@@ -179,11 +330,11 @@ fn format_markdown(
         out.push_str("| Path | Reason |\n");
         out.push_str("|------|--------|\n");
         for skip in skipped {
-            out.push_str(&format!(
-                "| `{}` | {} |\n",
-                skip.path,
-                sanitize_control_characters(&format_skip_reason(&skip.reason))
-            ));
+            out.push_str("| `");
+            out.push_str(&skip.path);
+            out.push_str("` | ");
+            write_skip_reason(&mut out, skip.reason, &mut scratch);
+            out.push_str(" |\n");
         }
         out.push('\n');
     }
@@ -198,99 +349,138 @@ fn format_markdown(
     out
 }
 
-/// Format as JSON.
-fn format_json(
-    entries: &[SnapshotEntry],
-    opts: &JsonOptions,
-    skipped: &[SkippedFile],
+#[derive(Serialize)]
+struct JsonFile<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content: Option<Cow<'a, str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hash: Option<&'a str>,
+    path: &'a str,
+    size: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    token_estimate: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct JsonSkipped<'a> {
+    path: &'a str,
+    reason: Cow<'a, str>,
+}
+
+// Fields are ordered like serde_json's default sorted Map keys so serialized
+// bytes remain identical to the previous Value-based formatting.
+#[derive(Serialize)]
+struct JsonDocument<'a> {
+    file_count: usize,
+    files: Vec<JsonFile<'a>>,
+    root: Cow<'a, str>,
+    skipped: Vec<JsonSkipped<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     token_estimate: Option<u64>,
     total_bytes: u64,
-    root: &Path,
+}
+
+/// Format as JSON.
+fn format_json<'a>(
+    entries: &'a [PreparedEntry<'_>],
+    opts: &JsonOptions,
+    skipped: &'a [PreparedSkipped<'_>],
+    token_estimate: Option<u64>,
+    total_bytes: u64,
+    root: &'a Path,
 ) -> String {
-    use serde_json::{Map, Value};
+    let mut files = Vec::with_capacity(entries.len());
+    let mut content_bytes = 0usize;
 
-    let mut files = Vec::new();
-
-    for entry in entries {
-        let mut file_obj = Map::new();
-        file_obj.insert(
-            "path".to_string(),
-            Value::String(entry.relative_path.to_string_lossy().to_string()),
-        );
-        file_obj.insert("size".to_string(), Value::Number(entry.size.into()));
-
-        if opts.include_contents {
-            file_obj.insert("content".to_string(), Value::String(entry.content.clone()));
-        }
-
+    for item in entries {
+        let entry: &'a SnapshotEntry = item.entry;
+        let content = if opts.include_contents {
+            content_bytes = content_bytes.saturating_add(entry.content.len());
+            Some(sanitize_cow(&entry.content))
+        } else {
+            None
+        };
+        let mut token_value = None;
         if opts.include_token_estimates {
             if let Some(tokens) = entry.token_estimate {
-                file_obj.insert("token_estimate".to_string(), Value::Number(tokens.into()));
+                token_value = Some(tokens);
             }
         }
-
-        if let Some(ref hash) = entry.hash {
-            file_obj.insert("hash".to_string(), Value::String(hash.clone()));
-        }
-
-        files.push(Value::Object(file_obj));
+        files.push(JsonFile {
+            content,
+            hash: item.hash.as_deref(),
+            path: item.relative_path.as_ref(),
+            size: entry.size,
+            token_estimate: token_value,
+        });
     }
 
-    let mut skipped_arr = Vec::new();
+    let mut skipped_arr = Vec::with_capacity(skipped.len());
     for skip in skipped {
-        let mut skip_obj = Map::new();
-        skip_obj.insert("path".to_string(), Value::String(skip.path.clone()));
-        skip_obj.insert(
-            "reason".to_string(),
-            Value::String(sanitize_control_characters(&format_skip_reason(
-                &skip.reason,
-            ))),
-        );
-        skipped_arr.push(Value::Object(skip_obj));
+        skipped_arr.push(JsonSkipped {
+            path: skip.path.as_ref(),
+            reason: skip_reason_cow(skip.reason),
+        });
     }
 
-    let mut root_obj = Map::new();
-    root_obj.insert(
-        "root".to_string(),
-        Value::String(sanitize_control_characters(&root.to_string_lossy())),
-    );
-    root_obj.insert(
-        "file_count".to_string(),
-        Value::Number(entries.len().into()),
-    );
-    root_obj.insert("total_bytes".to_string(), Value::Number(total_bytes.into()));
-    if let Some(tokens) = token_estimate {
-        root_obj.insert("token_estimate".to_string(), Value::Number(tokens.into()));
-    }
-    root_obj.insert("files".to_string(), Value::Array(files));
-    root_obj.insert("skipped".to_string(), Value::Array(skipped_arr));
+    let document = JsonDocument {
+        file_count: entries.len(),
+        files,
+        root: sanitized_path_cow(root),
+        skipped: skipped_arr,
+        token_estimate,
+        total_bytes,
+    };
 
-    let value = Value::Object(root_obj);
-
+    let capacity = content_bytes
+        .saturating_add(entries.len().saturating_mul(96))
+        .saturating_add(skipped.len().saturating_mul(48))
+        .saturating_add(256);
+    let mut out = Vec::with_capacity(capacity);
     if opts.pretty {
-        serde_json::to_string_pretty(&value).unwrap()
+        serde_json::to_writer_pretty(&mut out, &document).unwrap();
     } else {
-        serde_json::to_string(&value).unwrap()
+        serde_json::to_writer(&mut out, &document).unwrap();
     }
+    String::from_utf8(out).expect("serde_json emits valid UTF-8")
 }
 
 /// Format as plain text.
-fn format_text(entries: &[SnapshotEntry], opts: &TextOptions, skipped: &[SkippedFile]) -> String {
-    let mut out = String::new();
+fn format_text(
+    entries: &[PreparedEntry<'_>],
+    opts: &TextOptions,
+    skipped: &[PreparedSkipped<'_>],
+) -> String {
+    let content_bytes: usize = entries.iter().map(|item| item.entry.content.len()).sum();
+    let header_bytes: usize = entries
+        .iter()
+        .map(|item| item.relative_path.len() + 12)
+        .sum();
+    let separator_bytes = opts
+        .separator
+        .len()
+        .saturating_mul(entries.len().saturating_add(1));
+    let mut out = String::with_capacity(
+        content_bytes
+            .saturating_add(header_bytes)
+            .saturating_add(separator_bytes)
+            .saturating_add(skipped.len().saturating_mul(48))
+            .saturating_add(256),
+    );
+    let mut scratch = String::new();
 
-    for (i, entry) in entries.iter().enumerate() {
+    for (i, item) in entries.iter().enumerate() {
+        let entry = item.entry;
         if opts.include_headers {
-            out.push_str(&format!(
-                "=== {} ===\n",
-                sanitize_control_characters(&entry.relative_path.to_string_lossy())
-            ));
+            out.push_str("=== ");
+            out.push_str(&item.relative_path);
+            out.push_str(" ===\n");
         }
-        out.push_str(&entry.content);
-        if !entry.content.ends_with('\n') {
+        if !append_sanitized_content(&mut out, &entry.content, &mut scratch) {
             out.push('\n');
         }
 
-        if i < entries.len() - 1 {
+        if i + 1 < entries.len() {
             out.push_str(&opts.separator);
         }
     }
@@ -299,11 +489,10 @@ fn format_text(entries: &[SnapshotEntry], opts: &TextOptions, skipped: &[Skipped
         out.push_str(&opts.separator);
         out.push_str("=== SKIPPED FILES ===\n");
         for skip in skipped {
-            out.push_str(&format!(
-                "{}: {}\n",
-                skip.path,
-                sanitize_control_characters(&format_skip_reason(&skip.reason))
-            ));
+            out.push_str(&skip.path);
+            out.push_str(": ");
+            write_skip_reason(&mut out, skip.reason, &mut scratch);
+            out.push('\n');
         }
     }
 
@@ -311,30 +500,47 @@ fn format_text(entries: &[SnapshotEntry], opts: &TextOptions, skipped: &[Skipped
 }
 
 /// Build a tree representation of the file structure.
+#[cfg(test)]
 fn build_tree(entries: &[SnapshotEntry], max_depth: usize) -> String {
-    use std::collections::BTreeMap;
+    let prepared: Vec<PreparedEntry<'_>> = entries
+        .iter()
+        .map(|entry| PreparedEntry {
+            entry,
+            relative_path: sanitized_path_cow(&entry.relative_path),
+            hash: None,
+        })
+        .collect();
+    let mut out = String::new();
+    write_tree(&mut out, &prepared, max_depth);
+    out
+}
 
-    #[derive(Default)]
-    struct Node {
-        files: Vec<String>,
-        dirs: BTreeMap<String, Node>,
-    }
+#[derive(Default)]
+struct TreeNode {
+    files: Vec<String>,
+    dirs: std::collections::BTreeMap<String, TreeNode>,
+}
 
-    let mut root = Node::default();
+fn write_tree(out: &mut String, entries: &[PreparedEntry<'_>], max_depth: usize) {
+    let mut root = TreeNode::default();
 
-    for entry in entries {
+    for item in entries {
         let mut current = &mut root;
-        let components: Vec<_> = entry.relative_path.components().collect();
+        let path = Path::new(item.relative_path.as_ref());
+        let components: Vec<_> = path.components().collect();
 
         for (i, comp) in components.iter().enumerate() {
-            let name = comp.as_os_str().to_string_lossy().to_string();
+            let name = comp.as_os_str().to_string_lossy().into_owned();
 
             if i == components.len() - 1 {
                 // File
                 current.files.push(name);
             } else {
                 // Directory
-                current = current.dirs.entry(name).or_default();
+                current = current
+                    .dirs
+                    .entry(name)
+                    .or_insert_with(TreeNode::default);
             }
 
             // Check depth limit
@@ -345,51 +551,57 @@ fn build_tree(entries: &[SnapshotEntry], max_depth: usize) -> String {
         }
     }
 
-    fn render_node(
-        node: &Node,
-        prefix: &str,
-        is_last: bool,
+    fn write_node(
+        node: &TreeNode,
+        prefix: &mut String,
+        out: &mut String,
         max_depth: usize,
         current_depth: usize,
-    ) -> String {
-        let mut out = String::new();
+        is_last: bool,
+    ) {
         let (branch, child_prefix) = if is_last {
             ("└── ", "    ")
         } else {
             ("├── ", "│   ")
         };
 
-        // Render directories first
+        // Render directories first, preserving the original branch semantics.
         let dirs: Vec<_> = node.dirs.iter().collect();
-        for (i, (name, child)) in dirs.iter().enumerate() {
-            let is_last_dir = i == dirs.len() - 1 && node.files.is_empty();
-            out.push_str(&format!("{}{}{}/\n", prefix, branch, name));
+        let dir_count = dirs.len();
+        let prefix_len = prefix.len();
+        for (i, (name, child)) in dirs.into_iter().enumerate() {
+            let is_last_dir = i + 1 == dir_count && node.files.is_empty();
+            out.push_str(prefix);
+            out.push_str(branch);
+            out.push_str(name);
+            out.push_str("/\n");
             if max_depth == 0 || current_depth < max_depth {
-                out.push_str(&render_node(
+                prefix.push_str(child_prefix);
+                write_node(
                     child,
-                    &format!("{}{}", prefix, child_prefix),
-                    is_last_dir,
+                    prefix,
+                    out,
                     max_depth,
                     current_depth + 1,
-                ));
+                    is_last_dir,
+                );
+                prefix.truncate(prefix_len);
             }
         }
 
         // Render files
+        let file_count = node.files.len();
         for (i, file) in node.files.iter().enumerate() {
-            let is_last_file = i == node.files.len() - 1;
-            let (branch, _) = if is_last_file {
-                ("└── ", "    ")
-            } else {
-                ("├── ", "│   ")
-            };
-            out.push_str(&format!("{}{}{}\n", prefix, branch, file));
+            let is_last_file = i + 1 == file_count;
+            out.push_str(prefix);
+            out.push_str(if is_last_file { "└── " } else { "├── " });
+            out.push_str(file);
+            out.push('\n');
         }
-
-        out
     }
 
-    render_node(&root, "", true, max_depth, 0)
+    let mut prefix = String::new();
+    write_node(&root, &mut prefix, out, max_depth, 0, true);
 }
 
 /// Detect language from file extension for syntax highlighting.
@@ -446,21 +658,9 @@ fn detect_language(path: &Path) -> &'static str {
 }
 
 /// Format a skip reason for display.
+#[cfg(test)]
 fn format_skip_reason(reason: &SkipReason) -> String {
-    match reason {
-        SkipReason::ExcludedByGlob => "Excluded by glob pattern".to_string(),
-        SkipReason::GitIgnored => "Ignored by .gitignore".to_string(),
-        SkipReason::TooLarge => "File too large".to_string(),
-        SkipReason::Binary => "Binary file".to_string(),
-        SkipReason::SymlinkOutsideRoot => "Symlink points outside root".to_string(),
-        SkipReason::IoError(msg) => format!("I/O error: {}", msg),
-        SkipReason::Hidden => "Hidden file".to_string(),
-        SkipReason::InvalidEncoding => "Invalid UTF-8 encoding".to_string(),
-        SkipReason::UnsafeArchivePath => "Unsafe archive path".to_string(),
-        SkipReason::ArchiveLimitExceeded => "Archive safety limit exceeded".to_string(),
-        SkipReason::OutputArtifact => "Snapshot output excluded".to_string(),
-        SkipReason::UnsupportedEntry => "Unsupported archive entry".to_string(),
-    }
+    skip_reason_cow(reason).into_owned()
 }
 
 #[cfg(test)]

@@ -2,10 +2,10 @@ use std::fs;
 use std::path::PathBuf;
 
 use packer_core::{
-    collect_archive_entries, collect_files_with_skips, decode_text, estimate_snapshot_tokens,
-    estimate_tokens, format_snapshot, ArchiveLimits, EncodingRejection, JsonOptions,
-    MarkdownOptions, OutputFormat, PackConfig, SkipReason, SkippedFile, SnapshotConfig,
-    SnapshotEntry, TextOptions,
+    collect_archive_entries, collect_files_with_skips_deferred_encoding, collect_snapshot_entries,
+    estimate_snapshot_tokens, estimate_tokens, format_snapshot_with_config, ArchiveLimits,
+    JsonOptions, MarkdownOptions, OutputFormat, SkippedFile, SnapshotConfig, SnapshotEntry,
+    TextOptions,
 };
 use serde::{Deserialize, Serialize};
 
@@ -133,37 +133,16 @@ fn prepare_snapshot(request: SnapshotRequest) -> Result<PreparedSnapshot, String
     };
 
     let (mut entries, mut skipped, total_bytes) = if metadata.is_dir() {
-        let (files, mut skipped) =
-            collect_files_with_skips(&config).map_err(|error| error.to_string())?;
-        let mut entries = Vec::with_capacity(files.len());
-        let mut total_bytes = 0u64;
-
-        for file in files {
-            match fs::read(&file.absolute_path) {
-                Ok(bytes) => match decode_text(&bytes) {
-                    Ok(content) => {
-                        total_bytes = total_bytes.saturating_add(bytes.len() as u64);
-                        entries.push(SnapshotEntry {
-                            relative_path: file.relative_path,
-                            token_estimate: Some(estimate_tokens(content)),
-                            content: content.to_owned(),
-                            size: file.size,
-                            hash: None,
-                        });
-                    }
-                    Err(EncodingRejection::Binary) => {
-                        skipped.push((file.relative_path, SkipReason::Binary));
-                    }
-                    Err(EncodingRejection::InvalidEncoding) => {
-                        skipped.push((file.relative_path, SkipReason::InvalidEncoding));
-                    }
-                },
-                Err(error) => skipped.push((
-                    file.relative_path,
-                    SkipReason::IoError(error.to_string()),
-                )),
-            }
-        }
+        let (files, mut skipped) = collect_files_with_skips_deferred_encoding(&config)
+            .map_err(|error| error.to_string())?;
+        // Filtering and size caps run before any file body is opened; reads,
+        // decoding, and token estimates then run in bounded parallel workers.
+        let (entries, read_skipped) = collect_snapshot_entries(&files, config.max_file_size);
+        skipped.extend(read_skipped);
+        let total_bytes: u64 = entries
+            .iter()
+            .map(|entry| entry.content.len() as u64)
+            .sum();
         (entries, skipped, total_bytes)
     } else if metadata.is_file() {
         let (entries, skipped) =
@@ -225,13 +204,14 @@ fn preview_snapshot(request: SnapshotRequest) -> Result<SnapshotPreview, String>
 #[tauri::command]
 fn pack_snapshot(request: SnapshotRequest) -> Result<SnapshotResponse, String> {
     let snapshot = prepare_snapshot(request)?;
-    let content = format_snapshot(
+    let content = format_snapshot_with_config(
         &snapshot.entries,
-        &PackConfig::from(snapshot.config.clone()),
+        &snapshot.config,
         &snapshot.skipped_files,
         Some(snapshot.estimated_tokens),
         snapshot.total_bytes,
     );
+    let root = snapshot.config.root.to_string_lossy().into_owned();
 
     Ok(SnapshotResponse {
         content,
@@ -239,8 +219,17 @@ fn pack_snapshot(request: SnapshotRequest) -> Result<SnapshotResponse, String> {
         file_count: snapshot.entries.len(),
         total_bytes: snapshot.total_bytes,
         skipped_files: snapshot.skipped_files,
-        root: snapshot.config.root.to_string_lossy().into_owned(),
+        root,
     })
+}
+
+#[tauri::command]
+fn save_snapshot(path: String, content: String) -> Result<(), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("Choose a destination file first.".to_string());
+    }
+    fs::write(trimmed, content).map_err(|error| format!("Could not write snapshot: {error}"))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -250,7 +239,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             ping,
             preview_snapshot,
-            pack_snapshot
+            pack_snapshot,
+            save_snapshot
         ])
         .run(tauri::generate_context!())
         .expect("error while running Capple");

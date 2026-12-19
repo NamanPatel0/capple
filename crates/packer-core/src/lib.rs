@@ -7,6 +7,7 @@
 pub mod archive;
 pub mod config;
 pub mod encoding;
+pub mod entries;
 pub mod error;
 pub mod formatting;
 pub mod output;
@@ -21,13 +22,20 @@ pub use config::{
     SnapshotConfig, TextOptions,
 };
 pub use encoding::{
-    classify_prefix, decode_text, read_text_file, sniff_file, EncodingRejection, ReadTextError,
+    classify_prefix, decode_text, into_text, read_text_file, read_text_file_bounded, sniff_file,
+    EncodingRejection, ReadTextError,
 };
+pub use entries::{collect_snapshot_entries, collect_snapshot_entries_with_workers};
 pub use error::{PackError, PackResult};
-pub use formatting::{format_snapshot, sanitize_control_characters, SnapshotEntry};
+pub use formatting::{
+    format_snapshot, format_snapshot_with_config, sanitize_control_characters, SnapshotEntry,
+};
 pub use output::is_output_artifact_path;
 pub use tokens::{estimate_snapshot_tokens, estimate_tokens, TokenEstimate};
-pub use traversal::{collect_files, collect_files_with_skips, FileEntry};
+pub use traversal::{
+    collect_files, collect_files_with_skips, collect_files_with_skips_deferred_encoding,
+    FileEntry,
+};
 
 /// Returns a basic health-check response from `packer-core`.
 pub fn ping() -> &'static str {

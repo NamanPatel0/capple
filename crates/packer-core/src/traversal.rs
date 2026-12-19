@@ -2,9 +2,10 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 
 use glob::Pattern;
-use ignore::{DirEntry, WalkBuilder};
+use ignore::{DirEntry, ParallelVisitor, ParallelVisitorBuilder, WalkBuilder, WalkState};
 
 use crate::config::{SkipReason, SnapshotConfig};
 use crate::encoding::{self, EncodingRejection};
@@ -67,20 +68,43 @@ pub(crate) fn compile_globs(patterns: &[String]) -> PackResult<Vec<Pattern>> {
         .collect()
 }
 
+pub(crate) fn matches_any_str(path: &str, patterns: &[Pattern]) -> bool {
+    patterns.iter().any(|pattern| pattern.matches(path))
+}
+
 pub(crate) fn matches_any(path: &Path, patterns: &[Pattern]) -> bool {
-    let path = slash_path(path);
-    patterns.iter().any(|pattern| pattern.matches(&path))
+    matches_any_str(&slash_path(path), patterns)
 }
 
 pub(crate) fn matches_include(path: &Path, patterns: &[Pattern]) -> bool {
     patterns.is_empty() || matches_any(path, patterns)
 }
 
+pub(crate) fn matches_include_str(path: &str, patterns: &[Pattern]) -> bool {
+    patterns.is_empty() || matches_any_str(path, patterns)
+}
+
+/// Cap traversal/read parallelism so large trees cannot spawn unbounded workers.
+pub(crate) fn bounded_worker_count() -> usize {
+    std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1)
+        .clamp(1, 8)
+}
+
 /// Validate that a path resolves within the canonical snapshot root.
+#[cfg(test)]
 fn canonical_path_within_root(root: &Path, path: &Path) -> PackResult<PathBuf> {
     let root_canonical = root.canonicalize().with_path(&root.to_string_lossy())?;
+    canonical_path_within_canonical_root(&root_canonical, path)
+}
+
+fn canonical_path_within_canonical_root(
+    root_canonical: &Path,
+    path: &Path,
+) -> PackResult<PathBuf> {
     let path_canonical = path.canonicalize().with_path(&path.to_string_lossy())?;
-    if !path_canonical.starts_with(&root_canonical) {
+    if !path_canonical.starts_with(root_canonical) {
         return Err(PackError::path_traversal(path.to_string_lossy()));
     }
     Ok(path_canonical)
@@ -97,12 +121,12 @@ fn canonical_root(config: &SnapshotConfig) -> PackResult<PathBuf> {
     Ok(root)
 }
 
-fn walker(
+fn configure_walker(
+    builder: &mut WalkBuilder,
     root: &Path,
     config: &SnapshotConfig,
     output_exclusions: &[PathBuf],
-) -> impl Iterator<Item = Result<DirEntry, ignore::Error>> {
-    let mut builder = WalkBuilder::new(root);
+) {
     builder
         .hidden(false)
         .follow_links(config.follow_symlinks)
@@ -124,7 +148,199 @@ fn walker(
                     || is_excluded_output(relative, &output_for_filter))
         })
     });
-    builder.build()
+}
+
+enum ClassifiedEntry {
+    File(FileEntry),
+    Skipped(PathBuf, SkipReason),
+    Ignore,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_entry(
+    entry: &DirEntry,
+    root: &Path,
+    config: &SnapshotConfig,
+    include_patterns: &[Pattern],
+    exclude_patterns: &[Pattern],
+    output_exclusions: &[PathBuf],
+    sniff_encoding: bool,
+) -> ClassifiedEntry {
+    let path = entry.path();
+    let relative = match path.strip_prefix(root) {
+        Ok(relative) if !relative.as_os_str().is_empty() => relative.to_path_buf(),
+        _ => return ClassifiedEntry::Ignore, // The walker also yields the root directory itself.
+    };
+
+    if is_excluded_output(&relative, output_exclusions) {
+        if path.is_file() || path.is_symlink() {
+            return ClassifiedEntry::Skipped(relative, SkipReason::OutputArtifact);
+        }
+        return ClassifiedEntry::Ignore;
+    }
+
+    let Some(file_type) = entry.file_type() else {
+        return ClassifiedEntry::Ignore;
+    };
+    if file_type.is_dir() {
+        // WalkBuilder prunes artifact directories via filter_entry; this keeps
+        // post-visit callers from ever descending or emitting them.
+        if is_artifact_path(&relative) {
+            return ClassifiedEntry::Skipped(relative, SkipReason::ExcludedByGlob);
+        }
+        return ClassifiedEntry::Ignore;
+    }
+    if !file_type.is_file() && !file_type.is_symlink() {
+        return ClassifiedEntry::Ignore;
+    }
+
+    if is_artifact_path(&relative) {
+        return ClassifiedEntry::Skipped(relative, SkipReason::ExcludedByGlob);
+    }
+
+    // Compute the slash-normalized path once and reuse it for every glob check.
+    let relative_slash = slash_path(&relative);
+    if is_hidden(&relative) && !matches_any_str(&relative_slash, include_patterns) {
+        return ClassifiedEntry::Skipped(relative, SkipReason::Hidden);
+    }
+    if !matches_include_str(&relative_slash, include_patterns) {
+        return ClassifiedEntry::Ignore;
+    }
+    if matches_any_str(&relative_slash, exclude_patterns) {
+        return ClassifiedEntry::Skipped(relative, SkipReason::ExcludedByGlob);
+    }
+
+    let is_symlink = file_type.is_symlink();
+    if is_symlink && !config.follow_symlinks {
+        return ClassifiedEntry::Skipped(relative, SkipReason::SymlinkOutsideRoot);
+    }
+    let resolved_path = match canonical_path_within_canonical_root(root, path) {
+        Ok(resolved) => resolved,
+        Err(_) => {
+            return ClassifiedEntry::Skipped(relative, SkipReason::SymlinkOutsideRoot);
+        }
+    };
+
+    let metadata = match fs::metadata(&resolved_path) {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            return ClassifiedEntry::Skipped(relative, SkipReason::IoError(error.to_string()));
+        }
+    };
+    if !metadata.is_file() {
+        return ClassifiedEntry::Ignore;
+    }
+    // Size cap is evaluated before opening the file or sniffing encoding.
+    if metadata.len() > config.max_file_size {
+        return ClassifiedEntry::Skipped(relative, SkipReason::TooLarge);
+    }
+    if sniff_encoding {
+        match encoding::sniff_file(&resolved_path) {
+            Ok(Ok(())) => {}
+            Ok(Err(EncodingRejection::Binary)) => {
+                return ClassifiedEntry::Skipped(relative, SkipReason::Binary);
+            }
+            Ok(Err(EncodingRejection::InvalidEncoding)) => {
+                return ClassifiedEntry::Skipped(relative, SkipReason::InvalidEncoding);
+            }
+            Err(error) => {
+                return ClassifiedEntry::Skipped(relative, SkipReason::IoError(error.to_string()));
+            }
+        }
+    }
+
+    let symlink_target = if is_symlink {
+        match fs::read_link(path) {
+            Ok(target) => Some(target),
+            Err(error) => {
+                return ClassifiedEntry::Skipped(relative, SkipReason::IoError(error.to_string()));
+            }
+        }
+    } else {
+        None
+    };
+
+    ClassifiedEntry::File(FileEntry {
+        // Store the resolved in-root path rather than the symlink spelling so
+        // consumers do not later follow a link that was swapped after checking.
+        absolute_path: resolved_path,
+        relative_path: relative,
+        size: metadata.len(),
+        is_symlink,
+        symlink_target,
+    })
+}
+
+type CollectedBatch = (Vec<FileEntry>, Vec<(PathBuf, SkipReason)>);
+
+struct ParallelCollector<'a> {
+    root: &'a Path,
+    config: &'a SnapshotConfig,
+    include_patterns: &'a [Pattern],
+    exclude_patterns: &'a [Pattern],
+    output_exclusions: &'a [PathBuf],
+    sniff_encoding: bool,
+    files: Vec<FileEntry>,
+    skipped: Vec<(PathBuf, SkipReason)>,
+    tx: mpsc::Sender<CollectedBatch>,
+}
+
+impl ParallelVisitor for ParallelCollector<'_> {
+    fn visit(&mut self, item: Result<DirEntry, ignore::Error>) -> WalkState {
+        // A transient or unreadable entry must not make us panic or silently
+        // include anything. Walk errors have no reliable root-relative path.
+        if let Ok(entry) = item {
+            match classify_entry(
+                &entry,
+                self.root,
+                self.config,
+                self.include_patterns,
+                self.exclude_patterns,
+                self.output_exclusions,
+                self.sniff_encoding,
+            ) {
+                ClassifiedEntry::File(file) => self.files.push(file),
+                ClassifiedEntry::Skipped(path, reason) => self.skipped.push((path, reason)),
+                ClassifiedEntry::Ignore => {}
+            }
+        }
+        WalkState::Continue
+    }
+}
+
+impl Drop for ParallelCollector<'_> {
+    fn drop(&mut self) {
+        let _ = self.tx.send((
+            std::mem::take(&mut self.files),
+            std::mem::take(&mut self.skipped),
+        ));
+    }
+}
+
+struct CollectorBuilder<'a> {
+    root: &'a Path,
+    config: &'a SnapshotConfig,
+    include_patterns: &'a [Pattern],
+    exclude_patterns: &'a [Pattern],
+    output_exclusions: &'a [PathBuf],
+    sniff_encoding: bool,
+    tx: mpsc::Sender<CollectedBatch>,
+}
+
+impl<'a> ParallelVisitorBuilder<'a> for CollectorBuilder<'a> {
+    fn build(&mut self) -> Box<dyn ParallelVisitor + 'a> {
+        Box::new(ParallelCollector {
+            root: self.root,
+            config: self.config,
+            include_patterns: self.include_patterns,
+            exclude_patterns: self.exclude_patterns,
+            output_exclusions: self.output_exclusions,
+            sniff_encoding: self.sniff_encoding,
+            files: Vec::new(),
+            skipped: Vec::new(),
+            tx: self.tx.clone(),
+        })
+    }
 }
 
 /// Collect files from the root directory according to the snapshot configuration.
@@ -142,129 +358,54 @@ pub fn collect_files(config: &SnapshotConfig) -> PackResult<Vec<FileEntry>> {
 pub fn collect_files_with_skips(
     config: &SnapshotConfig,
 ) -> PackResult<(Vec<FileEntry>, Vec<(PathBuf, SkipReason)>)> {
+    collect_files_inner(config, true)
+}
+
+/// Collect filtered candidate files without sniffing file bodies.
+///
+/// Output self-exclusion, ignore globs, hidden/artifact rules, symlink checks,
+/// and size caps are applied before any file content is read. Encoding checks
+/// are deferred to the bounded reader so each candidate is opened only once.
+pub fn collect_files_with_skips_deferred_encoding(
+    config: &SnapshotConfig,
+) -> PackResult<(Vec<FileEntry>, Vec<(PathBuf, SkipReason)>)> {
+    collect_files_inner(config, false)
+}
+
+fn collect_files_inner(
+    config: &SnapshotConfig,
+    sniff_encoding: bool,
+) -> PackResult<(Vec<FileEntry>, Vec<(PathBuf, SkipReason)>)> {
     let root = canonical_root(config)?;
     let include_patterns = compile_globs(&config.include_globs)?;
     let exclude_patterns = compile_globs(&config.exclude_globs)?;
     let output_exclusions =
         resolve_output_exclusions(&root, &config.root, &config.output_paths);
+
+    let mut builder = WalkBuilder::new(&root);
+    configure_walker(&mut builder, &root, config, &output_exclusions);
+    builder.threads(bounded_worker_count());
+
+    let (tx, rx) = mpsc::channel();
+    let mut collector_builder = CollectorBuilder {
+        root: &root,
+        config,
+        include_patterns: &include_patterns,
+        exclude_patterns: &exclude_patterns,
+        output_exclusions: &output_exclusions,
+        sniff_encoding,
+        tx,
+    };
+    builder
+        .build_parallel()
+        .visit(&mut collector_builder);
+    drop(collector_builder);
+
     let mut files = Vec::new();
     let mut skipped = Vec::new();
-
-    for item in walker(&root, config, &output_exclusions) {
-        let entry = match item {
-            Ok(entry) => entry,
-            // A transient or unreadable entry must not make us panic or silently
-            // include anything. Walk errors have no reliable root-relative path.
-            Err(_) => continue,
-        };
-        let path = entry.path();
-        let relative = match path.strip_prefix(&root) {
-            Ok(relative) if !relative.as_os_str().is_empty() => relative.to_path_buf(),
-            _ => continue, // The walker also yields the root directory itself.
-        };
-
-        if is_excluded_output(&relative, &output_exclusions) {
-            if path.is_file() || path.is_symlink() {
-                skipped.push((relative, SkipReason::OutputArtifact));
-            }
-            continue;
-        }
-
-        let Some(file_type) = entry.file_type() else {
-            continue;
-        };
-        if file_type.is_dir() {
-            // WalkBuilder cannot prune using this post-entry filter, but doing so
-            // here still excludes artifact contents from the snapshot.
-            if is_artifact_path(&relative) {
-                skipped.push((relative, SkipReason::ExcludedByGlob));
-            }
-            continue;
-        }
-        if !file_type.is_file() && !file_type.is_symlink() {
-            continue;
-        }
-
-        if is_artifact_path(&relative) {
-            skipped.push((relative, SkipReason::ExcludedByGlob));
-            continue;
-        }
-        if is_hidden(&relative) && !matches_any(&relative, &include_patterns) {
-            skipped.push((relative, SkipReason::Hidden));
-            continue;
-        }
-        if !matches_include(&relative, &include_patterns) {
-            continue;
-        }
-        if matches_any(&relative, &exclude_patterns) {
-            skipped.push((relative, SkipReason::ExcludedByGlob));
-            continue;
-        }
-
-        let is_symlink = file_type.is_symlink();
-        if is_symlink && !config.follow_symlinks {
-            skipped.push((relative, SkipReason::SymlinkOutsideRoot));
-            continue;
-        }
-        let resolved_path = match canonical_path_within_root(&root, path) {
-            Ok(resolved) => resolved,
-            Err(_) => {
-                skipped.push((relative, SkipReason::SymlinkOutsideRoot));
-                continue;
-            }
-        };
-
-        let metadata = match fs::metadata(&resolved_path) {
-            Ok(metadata) => metadata,
-            Err(error) => {
-                skipped.push((relative, SkipReason::IoError(error.to_string())));
-                continue;
-            }
-        };
-        if !metadata.is_file() {
-            continue;
-        }
-        if metadata.len() > config.max_file_size {
-            skipped.push((relative, SkipReason::TooLarge));
-            continue;
-        }
-        match encoding::sniff_file(&resolved_path) {
-            Ok(Ok(())) => {}
-            Ok(Err(EncodingRejection::Binary)) => {
-                skipped.push((relative, SkipReason::Binary));
-                continue;
-            }
-            Ok(Err(EncodingRejection::InvalidEncoding)) => {
-                skipped.push((relative, SkipReason::InvalidEncoding));
-                continue;
-            }
-            Err(error) => {
-                skipped.push((relative, SkipReason::IoError(error.to_string())));
-                continue;
-            }
-        }
-
-        let symlink_target = if is_symlink {
-            match fs::read_link(path) {
-                Ok(target) => Some(target),
-                Err(error) => {
-                    skipped.push((relative, SkipReason::IoError(error.to_string())));
-                    continue;
-                }
-            }
-        } else {
-            None
-        };
-
-        files.push(FileEntry {
-            // Store the resolved in-root path rather than the symlink spelling so
-            // consumers do not later follow a link that was swapped after checking.
-            absolute_path: resolved_path,
-            relative_path: relative,
-            size: metadata.len(),
-            is_symlink,
-            symlink_target,
-        });
+    for (batch_files, batch_skipped) in rx.try_iter() {
+        files.extend(batch_files);
+        skipped.extend(batch_skipped);
     }
 
     files.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));

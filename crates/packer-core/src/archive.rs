@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use zip::ZipArchive;
 
 use crate::config::{SkipReason, SnapshotConfig};
-use crate::encoding::{decode_text, EncodingRejection};
+use crate::encoding::{into_text, EncodingRejection};
 use crate::error::{PackError, PackResult};
 use crate::formatting::SnapshotEntry;
 use crate::output::{is_excluded_output, resolve_archive_output_exclusions};
@@ -64,13 +64,12 @@ pub fn sanitize_archive_entry_path(name: &str) -> Option<PathBuf> {
     if name.is_empty() || name.contains('\0') {
         return None;
     }
-    let normalized = name.replace('\\', "/");
-    if normalized.starts_with('/') {
+    if name.starts_with('/') || name.starts_with('\\') {
         return None;
     }
 
     let mut path = PathBuf::new();
-    for component in normalized.split('/') {
+    for component in name.split(|ch| ch == '/' || ch == '\\') {
         if component.is_empty() || component == "." {
             continue;
         }
@@ -142,8 +141,8 @@ pub fn collect_zip_entries(
         resolve_archive_output_exclusions(archive_path, &config.output_paths);
     let per_entry_limit = limits.max_entry_bytes.min(config.max_file_size);
 
-    let mut entries = Vec::new();
-    let mut skipped = Vec::new();
+    let mut entries = Vec::with_capacity(archive.len().min(1024));
+    let mut skipped = Vec::with_capacity(archive.len().min(1024));
     let mut total_read = 0u64;
 
     for index in 0..archive.len() {
@@ -204,7 +203,13 @@ pub fn collect_zip_entries(
             )));
         }
 
-        let mut bytes = Vec::new();
+        let initial_capacity = usize::try_from(
+            declared_size
+                .min(per_entry_limit.saturating_add(1))
+                .min(8 * 1024 * 1024),
+        )
+        .unwrap_or(0);
+        let mut bytes = Vec::with_capacity(initial_capacity);
         let read_result = (&mut entry)
             .take(per_entry_limit.saturating_add(1))
             .read_to_end(&mut bytes);
@@ -223,14 +228,15 @@ pub fn collect_zip_entries(
             )));
         }
         total_read = total_read.saturating_add(bytes.len() as u64);
+        let size = bytes.len() as u64;
 
-        match decode_text(&bytes) {
+        match into_text(bytes) {
             Ok(content) => {
                 entries.push(SnapshotEntry {
                     relative_path: relative,
-                    token_estimate: Some(estimate_tokens(content)),
-                    content: content.to_owned(),
-                    size: bytes.len() as u64,
+                    token_estimate: Some(estimate_tokens(&content)),
+                    content,
+                    size,
                     hash: None,
                 });
             }
