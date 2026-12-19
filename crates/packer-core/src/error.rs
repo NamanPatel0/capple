@@ -44,6 +44,18 @@ pub enum PackError {
     #[error("walkdir error: {0}")]
     Walkdir(#[from] walkdir::Error),
 
+    /// ZIP archive parsing or reading error.
+    #[error("zip archive error: {0}")]
+    Zip(#[from] zip::result::ZipError),
+
+    /// Archive format or feature is not supported.
+    #[error("{0}")]
+    UnsupportedArchive(String),
+
+    /// Archive exceeded explicit safety limits.
+    #[error("archive safety limit exceeded: {0}")]
+    ArchiveLimitExceeded(String),
+
     /// Generic error with context.
     #[error("{0}")]
     Other(String),
@@ -72,6 +84,11 @@ impl PackError {
     /// Create a new `Other` error.
     pub fn other(msg: impl Into<String>) -> Self {
         Self::Other(msg.into())
+    }
+
+    /// Create a new `ArchiveLimitExceeded` error.
+    pub fn archive_limit_exceeded(msg: impl Into<String>) -> Self {
+        Self::ArchiveLimitExceeded(msg.into())
     }
 }
 

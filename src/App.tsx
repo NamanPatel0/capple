@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { open } from "@tauri-apps/plugin-dialog";
 
 type SnapshotFormat = "markdown" | "json" | "text";
 type SourceKind = "folder" | "archive";
@@ -62,8 +63,45 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function isRarPath(path: string): boolean {
+  return /\.rar$/i.test(path.trim());
+}
+
+const REASON_LABELS: Record<string, string> = {
+  excluded_by_glob: "Excluded by glob pattern",
+  git_ignored: "Ignored by .gitignore",
+  too_large: "File too large",
+  binary: "Binary file",
+  symlink_outside_root: "Symlink points outside root",
+  io_error: "I/O error",
+  hidden: "Hidden file",
+  invalid_encoding: "Invalid UTF-8 encoding",
+  unsafe_archive_path: "Unsafe archive path",
+  archive_limit_exceeded: "Archive safety limit exceeded",
+  output_artifact: "Snapshot output excluded",
+  unsupported_entry: "Unsupported archive entry",
+};
+
 function formatReason(reason: unknown): string {
-  if (typeof reason === "string") return reason;
+  if (typeof reason === "string") {
+    return REASON_LABELS[reason] ?? reason;
+  }
+  if (reason && typeof reason === "object" && !Array.isArray(reason)) {
+    const entries = Object.entries(reason as Record<string, unknown>);
+    if (entries.length === 1) {
+      const [key, value] = entries[0];
+      const label = REASON_LABELS[key] ?? key;
+      if (value === null || value === undefined || value === "") return label;
+      if (
+        typeof value === "string" ||
+        typeof value === "number" ||
+        typeof value === "boolean"
+      ) {
+        return `${label}: ${String(value)}`;
+      }
+      return `${label}: ${JSON.stringify(value)}`;
+    }
+  }
   try {
     return JSON.stringify(reason) ?? String(reason);
   } catch {
@@ -105,10 +143,40 @@ export function App() {
     setError(null);
   }
 
-  function pickSource(kind: SourceKind) {
+  async function pickSource(kind: SourceKind) {
+    if (sourceKind !== null && sourceKind !== kind) {
+      setRoot("");
+    }
     setSourceKind(kind);
-    setActiveStep(2);
+    setActiveStep(1);
     clearResults();
+    try {
+      const selected = await open(
+        kind === "folder"
+          ? {
+              title: "Choose a local folder",
+              directory: true,
+              multiple: false,
+            }
+          : {
+              title: "Choose an archive",
+              directory: false,
+              multiple: false,
+              filters: [{ name: "Archives", extensions: ["zip", "rar"] }],
+            },
+      );
+      const selectedPath = Array.isArray(selected) ? selected[0] : selected;
+      if (typeof selectedPath === "string" && selectedPath.length > 0) {
+        setRoot(selectedPath);
+        if (kind === "archive" && isRarPath(selectedPath)) {
+          setActiveStep(1);
+        } else {
+          setActiveStep(2);
+        }
+      }
+    } catch (reason) {
+      setError(`Native picker unavailable: ${errorMessage(reason)}`);
+    }
   }
 
   function updateRoot(value: string) {
@@ -277,7 +345,7 @@ export function App() {
                   }`}
                   aria-pressed={sourceKind === "folder"}
                   disabled={sourceLocked}
-                  onClick={() => pickSource("folder")}
+                  onClick={() => void pickSource("folder")}
                 >
                   <span className="source-icon" aria-hidden="true">
                     <svg
@@ -305,7 +373,7 @@ export function App() {
                   }`}
                   aria-pressed={sourceKind === "archive"}
                   disabled={sourceLocked}
-                  onClick={() => pickSource("archive")}
+                  onClick={() => void pickSource("archive")}
                 >
                   <span className="source-icon" aria-hidden="true">
                     <svg
@@ -322,7 +390,7 @@ export function App() {
                   </span>
                   <span className="source-copy">
                     <strong>ZIP/RAR Archive</strong>
-                    <span>Read files from a local .zip or .rar archive.</span>
+                    <span>Read files from a local .zip archive. RAR coming soon.</span>
                   </span>
                   <span className="source-check" aria-hidden="true" />
                 </button>
@@ -344,8 +412,35 @@ export function App() {
               <p className="field-hint">
                 {sourceLocked
                   ? "Source locked. Use a Back control to unlock Step 01 and switch."
-                  : "Pick a source to lock Step 01 and reveal Step 02."}
+                  : "Choose a source card to browse natively, or enter a path below."}
               </p>
+              {!sourceLocked && error && (
+                <div className="notice error-notice" role="alert">
+                  <h3>Source selection failed</h3>
+                  <p>{error}</p>
+                </div>
+              )}
+              {sourceKind === "archive" && isRarPath(root) && (
+                <div className="notice error-notice" role="alert">
+                  <h3>RAR archives are coming soon</h3>
+                  <p>
+                    RAR is not supported yet. Choose a .zip archive or a local folder
+                    instead.
+                  </p>
+                </div>
+              )}
+              {!sourceLocked && sourceKind !== null && (
+                <div className="step-actions">
+                  <button
+                    type="button"
+                    className="button primary-button"
+                    disabled={!root.trim() || isRarPath(root) || busy !== null}
+                    onClick={() => setActiveStep(2)}
+                  >
+                    Continue <span aria-hidden="true">→</span>
+                  </button>
+                </div>
+              )}
             </section>
           </li>
 

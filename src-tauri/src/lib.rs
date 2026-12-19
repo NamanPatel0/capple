@@ -2,9 +2,10 @@ use std::fs;
 use std::path::PathBuf;
 
 use packer_core::{
-    collect_files_with_skips, estimate_snapshot_tokens, estimate_tokens, format_snapshot,
-    JsonOptions, MarkdownOptions, OutputFormat, PackConfig, SkipReason, SkippedFile,
-    SnapshotConfig, SnapshotEntry, TextOptions,
+    collect_archive_entries, collect_files_with_skips, decode_text, estimate_snapshot_tokens,
+    estimate_tokens, format_snapshot, ArchiveLimits, EncodingRejection, JsonOptions,
+    MarkdownOptions, OutputFormat, PackConfig, SkipReason, SkippedFile, SnapshotConfig,
+    SnapshotEntry, TextOptions,
 };
 use serde::{Deserialize, Serialize};
 
@@ -94,7 +95,7 @@ struct PreparedSnapshot {
 fn prepare_snapshot(request: SnapshotRequest) -> Result<PreparedSnapshot, String> {
     let root = request.root.trim();
     if root.is_empty() {
-        return Err("Choose a snapshot root directory first.".to_string());
+        return Err("Choose a snapshot root directory or archive first.".to_string());
     }
 
     let output = match request.format.to_lowercase().as_str() {
@@ -116,6 +117,10 @@ fn prepare_snapshot(request: SnapshotRequest) -> Result<PreparedSnapshot, String
         other => return Err(format!("Unsupported snapshot format: {other}")),
     };
 
+    let source_path = PathBuf::from(root);
+    let metadata = fs::metadata(&source_path)
+        .map_err(|error| format!("Source path is not accessible: {root} ({error})"))?;
+
     let config = SnapshotConfig {
         root: PathBuf::from(root),
         include_globs: request.include_globs,
@@ -124,31 +129,53 @@ fn prepare_snapshot(request: SnapshotRequest) -> Result<PreparedSnapshot, String
         max_file_size: request.max_file_size,
         follow_symlinks: false,
         output,
+        output_paths: Vec::new(),
     };
 
-    let (files, mut skipped) =
-        collect_files_with_skips(&config).map_err(|error| error.to_string())?;
-    let mut entries = Vec::with_capacity(files.len());
-    let mut total_bytes = 0u64;
+    let (mut entries, mut skipped, total_bytes) = if metadata.is_dir() {
+        let (files, mut skipped) =
+            collect_files_with_skips(&config).map_err(|error| error.to_string())?;
+        let mut entries = Vec::with_capacity(files.len());
+        let mut total_bytes = 0u64;
 
-    for file in files {
-        match fs::read_to_string(&file.absolute_path) {
-            Ok(content) => {
-                total_bytes = total_bytes.saturating_add(file.size);
-                entries.push(SnapshotEntry {
-                    relative_path: file.relative_path,
-                    token_estimate: Some(estimate_tokens(&content)),
-                    content,
-                    size: file.size,
-                    hash: None,
-                });
+        for file in files {
+            match fs::read(&file.absolute_path) {
+                Ok(bytes) => match decode_text(&bytes) {
+                    Ok(content) => {
+                        total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+                        entries.push(SnapshotEntry {
+                            relative_path: file.relative_path,
+                            token_estimate: Some(estimate_tokens(content)),
+                            content: content.to_owned(),
+                            size: file.size,
+                            hash: None,
+                        });
+                    }
+                    Err(EncodingRejection::Binary) => {
+                        skipped.push((file.relative_path, SkipReason::Binary));
+                    }
+                    Err(EncodingRejection::InvalidEncoding) => {
+                        skipped.push((file.relative_path, SkipReason::InvalidEncoding));
+                    }
+                },
+                Err(error) => skipped.push((
+                    file.relative_path,
+                    SkipReason::IoError(error.to_string()),
+                )),
             }
-            Err(error) => skipped.push((
-                file.relative_path,
-                SkipReason::IoError(error.to_string()),
-            )),
         }
-    }
+        (entries, skipped, total_bytes)
+    } else if metadata.is_file() {
+        let (entries, skipped) =
+            collect_archive_entries(&source_path, &config, &ArchiveLimits::default())
+                .map_err(|error| error.to_string())?;
+        let total_bytes: u64 = entries.iter().map(|entry| entry.size).sum();
+        (entries, skipped, total_bytes)
+    } else {
+        return Err(format!(
+            "Source path is neither a folder nor a supported archive: {root}"
+        ));
+    };
 
     entries.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
     skipped.sort_by(|left, right| left.0.cmp(&right.0));
@@ -219,6 +246,7 @@ fn pack_snapshot(request: SnapshotRequest) -> Result<SnapshotResponse, String> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             ping,
             preview_snapshot,

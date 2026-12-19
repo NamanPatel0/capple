@@ -1,14 +1,15 @@
 //! Safe directory traversal and filtering for codebase snapshots.
 
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use glob::Pattern;
 use ignore::{DirEntry, WalkBuilder};
 
 use crate::config::{SkipReason, SnapshotConfig};
+use crate::encoding::{self, EncodingRejection};
 use crate::error::{PackError, PackResult, PathContext};
+use crate::output::{is_excluded_output, resolve_output_exclusions};
 
 /// Represents a file entry collected during traversal.
 #[derive(Debug, Clone)]
@@ -42,12 +43,12 @@ const ARTIFACT_NAMES: &[&str] = &[
     "__pycache__",
 ];
 
-fn is_hidden(path: &Path) -> bool {
+pub(crate) fn is_hidden(path: &Path) -> bool {
     path.components()
         .any(|component| component.as_os_str().to_string_lossy().starts_with('.'))
 }
 
-fn is_artifact_path(path: &Path) -> bool {
+pub(crate) fn is_artifact_path(path: &Path) -> bool {
     path.components().any(|component| {
         let name = component.as_os_str().to_string_lossy();
         ARTIFACT_NAMES.contains(&name.as_ref())
@@ -59,19 +60,19 @@ fn slash_path(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
-fn compile_globs(patterns: &[String]) -> PackResult<Vec<Pattern>> {
+pub(crate) fn compile_globs(patterns: &[String]) -> PackResult<Vec<Pattern>> {
     patterns
         .iter()
         .map(|pattern| Pattern::new(pattern).map_err(Into::into))
         .collect()
 }
 
-fn matches_any(path: &Path, patterns: &[Pattern]) -> bool {
+pub(crate) fn matches_any(path: &Path, patterns: &[Pattern]) -> bool {
     let path = slash_path(path);
     patterns.iter().any(|pattern| pattern.matches(&path))
 }
 
-fn matches_include(path: &Path, patterns: &[Pattern]) -> bool {
+pub(crate) fn matches_include(path: &Path, patterns: &[Pattern]) -> bool {
     patterns.is_empty() || matches_any(path, patterns)
 }
 
@@ -83,21 +84,6 @@ fn canonical_path_within_root(root: &Path, path: &Path) -> PackResult<PathBuf> {
         return Err(PackError::path_traversal(path.to_string_lossy()));
     }
     Ok(path_canonical)
-}
-
-/// Binary sniffing based on a bounded prefix. NUL bytes and invalid UTF-8 indicate
-/// binary data; an incomplete UTF-8 sequence at the end of the prefix is allowed.
-fn is_binary(path: &Path) -> PackResult<bool> {
-    let mut file = fs::File::open(path).with_path(&path.to_string_lossy())?;
-    let mut buffer = [0u8; 8192];
-    let count = file.read(&mut buffer).with_path(&path.to_string_lossy())?;
-    let bytes = &buffer[..count];
-    if bytes.contains(&0) {
-        return Ok(true);
-    }
-    Ok(std::str::from_utf8(bytes)
-        .err()
-        .is_some_and(|error| error.error_len().is_some()))
 }
 
 fn canonical_root(config: &SnapshotConfig) -> PackResult<PathBuf> {
@@ -114,6 +100,7 @@ fn canonical_root(config: &SnapshotConfig) -> PackResult<PathBuf> {
 fn walker(
     root: &Path,
     config: &SnapshotConfig,
+    output_exclusions: &[PathBuf],
 ) -> impl Iterator<Item = Result<DirEntry, ignore::Error>> {
     let mut builder = WalkBuilder::new(root);
     builder
@@ -125,14 +112,17 @@ fn walker(
         .ignore(config.respect_gitignore)
         .parents(config.respect_gitignore);
     let root_for_filter = root.to_path_buf();
+    let output_for_filter = output_exclusions.to_vec();
     builder.filter_entry(move |entry| {
         let relative = entry
             .path()
             .strip_prefix(&root_for_filter)
             .unwrap_or(entry.path());
-        !entry
-            .file_type()
-            .is_some_and(|kind| kind.is_dir() && is_artifact_path(relative))
+        !entry.file_type().is_some_and(|kind| {
+            kind.is_dir()
+                && (is_artifact_path(relative)
+                    || is_excluded_output(relative, &output_for_filter))
+        })
     });
     builder.build()
 }
@@ -155,10 +145,12 @@ pub fn collect_files_with_skips(
     let root = canonical_root(config)?;
     let include_patterns = compile_globs(&config.include_globs)?;
     let exclude_patterns = compile_globs(&config.exclude_globs)?;
+    let output_exclusions =
+        resolve_output_exclusions(&root, &config.root, &config.output_paths);
     let mut files = Vec::new();
     let mut skipped = Vec::new();
 
-    for item in walker(&root, config) {
+    for item in walker(&root, config, &output_exclusions) {
         let entry = match item {
             Ok(entry) => entry,
             // A transient or unreadable entry must not make us panic or silently
@@ -170,6 +162,13 @@ pub fn collect_files_with_skips(
             Ok(relative) if !relative.as_os_str().is_empty() => relative.to_path_buf(),
             _ => continue, // The walker also yields the root directory itself.
         };
+
+        if is_excluded_output(&relative, &output_exclusions) {
+            if path.is_file() || path.is_symlink() {
+                skipped.push((relative, SkipReason::OutputArtifact));
+            }
+            continue;
+        }
 
         let Some(file_type) = entry.file_type() else {
             continue;
@@ -229,16 +228,20 @@ pub fn collect_files_with_skips(
             skipped.push((relative, SkipReason::TooLarge));
             continue;
         }
-        match is_binary(&resolved_path) {
-            Ok(true) => {
+        match encoding::sniff_file(&resolved_path) {
+            Ok(Ok(())) => {}
+            Ok(Err(EncodingRejection::Binary)) => {
                 skipped.push((relative, SkipReason::Binary));
+                continue;
+            }
+            Ok(Err(EncodingRejection::InvalidEncoding)) => {
+                skipped.push((relative, SkipReason::InvalidEncoding));
                 continue;
             }
             Err(error) => {
                 skipped.push((relative, SkipReason::IoError(error.to_string())));
                 continue;
             }
-            Ok(false) => {}
         }
 
         let symlink_target = if is_symlink {
@@ -421,13 +424,72 @@ mod tests {
     }
 
     #[test]
-    fn binary_detection_is_bounded_and_non_panicking() {
+    fn encoding_sniffing_is_bounded_and_distinguishes_errors() {
         let dir = tempdir().unwrap();
         fs::write(dir.path().join("text"), "hello café\n").unwrap();
         fs::write(dir.path().join("binary"), b"valid prefix\0binary").unwrap();
         fs::write(dir.path().join("invalid"), [0xff, 0xfe, 0xfd]).unwrap();
-        assert!(!is_binary(&dir.path().join("text")).unwrap());
-        assert!(is_binary(&dir.path().join("binary")).unwrap());
-        assert!(is_binary(&dir.path().join("invalid")).unwrap());
+        assert_eq!(
+            encoding::sniff_file(&dir.path().join("text")).unwrap(),
+            Ok(())
+        );
+        assert_eq!(
+            encoding::sniff_file(&dir.path().join("binary")).unwrap(),
+            Err(EncodingRejection::Binary)
+        );
+        assert_eq!(
+            encoding::sniff_file(&dir.path().join("invalid")).unwrap(),
+            Err(EncodingRejection::InvalidEncoding)
+        );
+    }
+
+    #[test]
+    fn traversal_skips_invalid_encoding_with_specific_reason() {
+        let dir = setup_test_dir();
+        fs::write(dir.path().join("latin1.txt"), [0xff, 0xfe, 0xfd]).unwrap();
+        let config = SnapshotConfig {
+            root: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let (found, skipped) = collect_files_with_skips(&config).unwrap();
+        assert!(!paths(&found).contains(&"latin1.txt".to_string()));
+        assert!(skipped.iter().any(|(path, reason)| {
+            path == Path::new("latin1.txt") && *reason == SkipReason::InvalidEncoding
+        }));
+    }
+
+    #[test]
+    fn traversal_excludes_output_artifacts_and_configured_outputs() {
+        let dir = setup_test_dir();
+        let root = dir.path();
+        fs::write(root.join("capple-output.md"), "old snapshot").unwrap();
+        fs::write(root.join("capple-snapshot.json"), "{}").unwrap();
+        fs::create_dir_all(root.join(".capple")).unwrap();
+        fs::write(root.join(".capple/state.txt"), "state").unwrap();
+        fs::create_dir_all(root.join("exports")).unwrap();
+        fs::write(root.join("exports/snapshot.txt"), "old export").unwrap();
+        fs::write(root.join("exports/keep.txt"), "keep").unwrap();
+
+        let config = SnapshotConfig {
+            root: root.to_path_buf(),
+            output_paths: vec![
+                PathBuf::from("exports/snapshot.txt"),
+                root.join("exports").join("snapshot.txt"),
+            ],
+            ..Default::default()
+        };
+        let (found, skipped) = collect_files_with_skips(&config).unwrap();
+        let found = paths(&found);
+        assert!(!found.contains(&"capple-output.md".to_string()));
+        assert!(!found.contains(&"capple-snapshot.json".to_string()));
+        assert!(!found.contains(&".capple/state.txt".to_string()));
+        assert!(!found.contains(&"exports/snapshot.txt".to_string()));
+        assert!(found.contains(&"exports/keep.txt".to_string()));
+        assert!(skipped.iter().any(|(path, reason)| {
+            path == Path::new("capple-output.md") && *reason == SkipReason::OutputArtifact
+        }));
+        assert!(skipped.iter().any(|(path, reason)| {
+            path == Path::new("exports/snapshot.txt") && *reason == SkipReason::OutputArtifact
+        }));
     }
 }

@@ -21,6 +21,36 @@ pub struct SnapshotEntry {
     pub hash: Option<String>,
 }
 
+/// Sanitize control characters for formatted snapshot output.
+///
+/// Normalizes CRLF and lone CR to LF, preserves tabs and newlines, and replaces
+/// every other control character (including terminal escape/CSV control bytes)
+/// and bidi formatting override with U+FFFD.
+pub fn sanitize_control_characters(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            out.push('\n');
+        } else if ch == '\n' || ch == '\t' {
+            out.push(ch);
+        } else if ch.is_control()
+            || matches!(
+                ch,
+                '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+            )
+        {
+            out.push('\u{FFFD}');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// Format a snapshot according to the output format configuration.
 pub fn format_snapshot(
     entries: &[SnapshotEntry],
@@ -29,11 +59,29 @@ pub fn format_snapshot(
     token_estimate: Option<u64>,
     total_bytes: u64,
 ) -> String {
+    // Sanitize before formatting so every output format emits safe text.
+    let mut entries = entries.to_vec();
+    for entry in &mut entries {
+        entry.content = sanitize_control_characters(&entry.content);
+        let path_text = entry.relative_path.to_string_lossy().into_owned();
+        let sanitized_path = sanitize_control_characters(&path_text);
+        if sanitized_path != path_text {
+            entry.relative_path = PathBuf::from(sanitized_path);
+        }
+        if let Some(hash) = &mut entry.hash {
+            *hash = sanitize_control_characters(hash);
+        }
+    }
     // Normalize input order at the formatting boundary so callers receive the same
     // byte-for-byte output even if traversal or upstream code supplied another order.
-    let mut entries = entries.to_vec();
     entries.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
     let mut skipped = skipped.to_vec();
+    for skip in &mut skipped {
+        skip.path = sanitize_control_characters(&skip.path);
+        if let SkipReason::IoError(message) = &mut skip.reason {
+            *message = sanitize_control_characters(message);
+        }
+    }
     skipped.sort_by(|left, right| left.path.cmp(&right.path));
 
     match &config.snapshot.output {
@@ -70,7 +118,10 @@ fn format_markdown(
 
     // Header
     out.push_str("# Codebase Snapshot\n\n");
-    out.push_str(&format!("**Root:** `{}`\n", root.display()));
+    out.push_str(&format!(
+        "**Root:** `{}`\n",
+        sanitize_control_characters(&root.display().to_string())
+    ));
     out.push_str(&format!("**Files:** {}\n", entries.len()));
     out.push_str(&format!("**Total Size:** {} bytes\n", total_bytes));
     if opts.include_token_estimate {
@@ -93,9 +144,9 @@ fn format_markdown(
 
     for entry in entries {
         let display_path = if opts.use_relative_paths {
-            entry.relative_path.to_string_lossy().to_string()
+            sanitize_control_characters(&entry.relative_path.to_string_lossy())
         } else {
-            root.join(&entry.relative_path).display().to_string()
+            sanitize_control_characters(&root.join(&entry.relative_path).display().to_string())
         };
 
         out.push_str(&format!("### `{}`\n\n", display_path));
@@ -131,7 +182,7 @@ fn format_markdown(
             out.push_str(&format!(
                 "| `{}` | {} |\n",
                 skip.path,
-                format_skip_reason(&skip.reason)
+                sanitize_control_characters(&format_skip_reason(&skip.reason))
             ));
         }
         out.push('\n');
@@ -191,7 +242,9 @@ fn format_json(
         skip_obj.insert("path".to_string(), Value::String(skip.path.clone()));
         skip_obj.insert(
             "reason".to_string(),
-            Value::String(format_skip_reason(&skip.reason)),
+            Value::String(sanitize_control_characters(&format_skip_reason(
+                &skip.reason,
+            ))),
         );
         skipped_arr.push(Value::Object(skip_obj));
     }
@@ -199,7 +252,7 @@ fn format_json(
     let mut root_obj = Map::new();
     root_obj.insert(
         "root".to_string(),
-        Value::String(root.to_string_lossy().to_string()),
+        Value::String(sanitize_control_characters(&root.to_string_lossy())),
     );
     root_obj.insert(
         "file_count".to_string(),
@@ -227,7 +280,10 @@ fn format_text(entries: &[SnapshotEntry], opts: &TextOptions, skipped: &[Skipped
 
     for (i, entry) in entries.iter().enumerate() {
         if opts.include_headers {
-            out.push_str(&format!("=== {} ===\n", entry.relative_path.display()));
+            out.push_str(&format!(
+                "=== {} ===\n",
+                sanitize_control_characters(&entry.relative_path.to_string_lossy())
+            ));
         }
         out.push_str(&entry.content);
         if !entry.content.ends_with('\n') {
@@ -246,7 +302,7 @@ fn format_text(entries: &[SnapshotEntry], opts: &TextOptions, skipped: &[Skipped
             out.push_str(&format!(
                 "{}: {}\n",
                 skip.path,
-                format_skip_reason(&skip.reason)
+                sanitize_control_characters(&format_skip_reason(&skip.reason))
             ));
         }
     }
@@ -399,6 +455,11 @@ fn format_skip_reason(reason: &SkipReason) -> String {
         SkipReason::SymlinkOutsideRoot => "Symlink points outside root".to_string(),
         SkipReason::IoError(msg) => format!("I/O error: {}", msg),
         SkipReason::Hidden => "Hidden file".to_string(),
+        SkipReason::InvalidEncoding => "Invalid UTF-8 encoding".to_string(),
+        SkipReason::UnsafeArchivePath => "Unsafe archive path".to_string(),
+        SkipReason::ArchiveLimitExceeded => "Archive safety limit exceeded".to_string(),
+        SkipReason::OutputArtifact => "Snapshot output excluded".to_string(),
+        SkipReason::UnsupportedEntry => "Unsupported archive entry".to_string(),
     }
 }
 
@@ -634,5 +695,67 @@ mod tests {
             "I/O error: test"
         );
         assert_eq!(format_skip_reason(&SkipReason::Hidden), "Hidden file");
+        assert_eq!(
+            format_skip_reason(&SkipReason::InvalidEncoding),
+            "Invalid UTF-8 encoding"
+        );
+        assert_eq!(
+            format_skip_reason(&SkipReason::UnsafeArchivePath),
+            "Unsafe archive path"
+        );
+        assert_eq!(
+            format_skip_reason(&SkipReason::ArchiveLimitExceeded),
+            "Archive safety limit exceeded"
+        );
+        assert_eq!(
+            format_skip_reason(&SkipReason::OutputArtifact),
+            "Snapshot output excluded"
+        );
+        assert_eq!(
+            format_skip_reason(&SkipReason::UnsupportedEntry),
+            "Unsupported archive entry"
+        );
+    }
+
+    #[test]
+    fn sanitization_removes_control_characters_from_formatted_output() {
+        assert_eq!(
+            sanitize_control_characters("a\r\nb\rc\td\u{0000}e\u{001b}[31mf\u{007f}g"),
+            "a\nb\nc\td\u{FFFD}e\u{FFFD}[31mf\u{FFFD}g"
+        );
+
+        let entries = vec![SnapshotEntry {
+            relative_path: PathBuf::from("src/evil\u{0007}.rs"),
+            content: "fn main() {\u{0000}\u{001b}[31mred\u{001b}[0m}\r\n".to_string(),
+            size: 20,
+            token_estimate: None,
+            hash: None,
+        }];
+        let skipped = vec![SkippedFile {
+            path: "bad\u{0008}.txt".to_string(),
+            reason: SkipReason::IoError("broken\u{001b} stream".to_string()),
+        }];
+        let config = PackConfig::from(crate::config::SnapshotConfig::default());
+        let output = format_snapshot(&entries, &config, &skipped, None, 20);
+
+        assert!(output.contains('\u{FFFD}'));
+        assert!(output.contains("red"));
+        assert!(!output.contains('\u{0000}'));
+        assert!(!output.contains('\u{001b}'));
+        assert!(!output.contains('\u{0007}'));
+        assert!(!output.contains('\u{0008}'));
+        assert!(!output.contains('\u{007f}'));
+
+        let mut json_config = PackConfig::from(crate::config::SnapshotConfig::default());
+        json_config.snapshot.output = crate::config::OutputFormat::Json(
+            crate::config::JsonOptions::default(),
+        );
+        let json_output = format_snapshot(&entries, &json_config, &skipped, None, 20);
+        let parsed: serde_json::Value = serde_json::from_str(&json_output).unwrap();
+        assert!(parsed["files"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains('\u{FFFD}'));
+        assert!(!json_output.contains('\u{001b}'));
     }
 }

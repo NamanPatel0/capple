@@ -35,6 +35,11 @@ pub struct SnapshotConfig {
     /// Output format configuration.
     #[serde(default)]
     pub output: OutputFormat,
+
+    /// Caller-configured output paths (absolute or relative to root) that must
+    /// never be re-ingested on subsequent runs.
+    #[serde(default)]
+    pub output_paths: Vec<PathBuf>,
 }
 
 fn default_true() -> bool {
@@ -55,6 +60,7 @@ impl Default for SnapshotConfig {
             max_file_size: default_max_file_size(),
             follow_symlinks: false,
             output: OutputFormat::default(),
+            output_paths: Vec::new(),
         }
     }
 }
@@ -232,6 +238,16 @@ pub enum SkipReason {
     IoError(String),
     /// File is hidden (starts with .) and not explicitly included.
     Hidden,
+    /// File content is not valid UTF-8 text.
+    InvalidEncoding,
+    /// Archive entry path is absolute, traverses outside root, or is invalid.
+    UnsafeArchivePath,
+    /// Archive entry or archive exceeded explicit safety limits.
+    ArchiveLimitExceeded,
+    /// Snapshot output artifact or configured output path excluded from input.
+    OutputArtifact,
+    /// Archive entry type or feature is not supported (e.g. symlink/encrypted).
+    UnsupportedEntry,
 }
 
 #[cfg(test)]
@@ -249,6 +265,7 @@ mod tests {
         assert_eq!(config.max_file_size, 10 * 1024 * 1024);
         assert!(!config.follow_symlinks);
         assert!(matches!(config.output, OutputFormat::Markdown(_)));
+        assert!(config.output_paths.is_empty());
     }
 
     #[test]
