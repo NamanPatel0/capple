@@ -14,7 +14,7 @@ Offline codebase snapshot app built on Rust and Tauri 2.
 
 ---
 
-Capple is a Rust-based alternative to Repomix for turning local codebases into clean snapshots for chatbots without requiring Node.js on the user's machine, a browser app, or a third-party GUI wrapper (unlike Repomix's CLI).
+Capple is a Rust-based alternative to Repomix for turning local codebases into clean snapshots for chatbots without requiring Node.js on the user's machine, a browser, or a third-party GUI wrapper (unlike Repomix's CLI).
 
 ## Structure
 
