@@ -1,6 +1,13 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "bundle": {
+    "externalBin": ["binaries/capple-cli"],
+    "resources": ["icons/icon.ico"],
+    "windows": {
+      "nsis": {
+        "installerHooks": "./windows/hooks.nsh"
+      }
+    },
     "icon": [
       "icons/windows/32x32.png",
       "icons/windows/128x128.png",

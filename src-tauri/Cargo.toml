@@ -1,6 +1,6 @@
 [package]
 name = "capple"
-version = "0.1.0"
+version = "0.1.1"
 description = "Capple desktop application"
 edition = "2021"
 

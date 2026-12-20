@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to publish (for example, v0.1.0)"
+        description: "Release tag to publish (for example, v0.1.1)"
         required: true
         type: string
 
@@ -98,6 +98,16 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci --no-audit --no-fund
 
+      - name: Build and stage Windows CLI sidecar
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo build --release -p capple-cli
+          $sidecarDir = "src-tauri/binaries"
+          New-Item -ItemType Directory -Force -Path $sidecarDir | Out-Null
+          Copy-Item "target/release/capple-cli.exe" "$sidecarDir/capple-cli-x86_64-pc-windows-msvc.exe" -Force
+
       - name: Build Tauri bundles
         run: npm run tauri -- build ${{ matrix.bundle_args }}
 
@@ -111,10 +121,17 @@ jobs:
           if (-not (Test-Path $exe)) {
             throw "Expected release binary not found: $exe"
           }
+          $cli = "target/release/capple-cli.exe"
+          if (-not (Test-Path $cli)) {
+            throw "Expected CLI binary not found: $cli"
+          }
           $stage = "portable/Capple_${version}_windows-x64-portable"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item -Path $exe -Destination (Join-Path $stage "capple.exe") -Force
-          Compress-Archive -Path (Join-Path $stage "capple.exe") `
+          Copy-Item -Path $cli -Destination (Join-Path $stage "capple-cli.exe") -Force
+          New-Item -ItemType Directory -Force -Path (Join-Path $stage "icons") | Out-Null
+          Copy-Item -Path "src-tauri/icons/icon.ico" -Destination (Join-Path $stage "icons/icon.ico") -Force
+          Compress-Archive -Path (Join-Path $stage "*") `
             -DestinationPath "portable/Capple_${version}_windows-x64-portable.zip" -Force
 
       - name: Upload build artifacts

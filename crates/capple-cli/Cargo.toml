@@ -1,0 +1,16 @@
+[package]
+name = "capple-cli"
+version = "0.1.1"
+edition = "2021"
+description = "Headless CLI for Capple snapshots and Windows Explorer context-menu integration"
+
+[[bin]]
+name = "capple-cli"
+path = "src/main.rs"
+
+[dependencies]
+packer-core = { path = "../packer-core" }
+
+[dev-dependencies]
+tempfile = "3"
+zip = { version = "2.4", default-features = false, features = ["deflate"] }
