@@ -131,6 +131,8 @@ jobs:
           Copy-Item -Path $cli -Destination (Join-Path $stage "capple-cli.exe") -Force
           New-Item -ItemType Directory -Force -Path (Join-Path $stage "icons") | Out-Null
           Copy-Item -Path "src-tauri/icons/icon.ico" -Destination (Join-Path $stage "icons/icon.ico") -Force
+          Copy-Item -Path "scripts/windows/install-context-menu.cmd" -Destination (Join-Path $stage "install-context-menu.cmd") -Force
+          Copy-Item -Path "scripts/windows/uninstall-context-menu.cmd" -Destination (Join-Path $stage "uninstall-context-menu.cmd") -Force
           Compress-Archive -Path (Join-Path $stage "*") `
             -DestinationPath "portable/Capple_${version}_windows-x64-portable.zip" -Force
 
